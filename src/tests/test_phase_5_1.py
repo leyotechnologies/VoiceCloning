@@ -254,7 +254,7 @@ class TestPhase5_1_API_Gateway(unittest.TestCase):
 
         mock_cuda = MagicMock()
         type(mock_cuda).is_available = PropertyMock(return_value=True)
-        type(mock_cuda).mem_get_info = PropertyMock(return_value=(int(1024**3 * 2.5), int(1024**3 * 8)))
+        type(mock_cuda).mem_get_info = PropertyMock(return_value=(int(1024**3 * 3.0), int(1024**3 * 6)))
 
         with patch('engine.monitor.resource.torch.cuda', mock_cuda):
             with patch.object(self.adapter.resource_monitor, 'is_gpu_available', return_value=True):
@@ -276,7 +276,7 @@ class TestPhase5_1_API_Gateway(unittest.TestCase):
         with patch('engine.profile.manager.VoiceProfileManager.is_authorized', return_value=False), \
              patch('engine.monitor.resource.torch.cuda') as mock_cuda:
             mock_cuda.is_available.return_value = True
-            mock_cuda.mem_get_info.return_value = (int(1024**3 * 2.5), int(1024**3 * 8))
+            mock_cuda.mem_get_info.return_value = (int(1024**3 * 3.0), int(1024**3 * 6))
             try:
                 self.adapter.synthesize(
                     "Hello",
@@ -292,11 +292,10 @@ class TestPhase5_1_API_Gateway(unittest.TestCase):
 
     @patch('engine.monitor.resource.torch.cuda')
     def test_api_gpu_available_within_threshold(self, mock_cuda):
-        """Test synthesis when GPU is available and within VRAM threshold."""
-        # Mock torch.cuda.is_available() returns True
+        """Test synthesis when GPU is available and within free VRAM threshold."""
         mock_cuda.is_available.return_value = True
-        # Mock mem_get_info to show we're within threshold
-        mock_cuda.mem_get_info.return_value = (int(1024**3 * 2.5), int(1024**3 * 8))
+        # 3.0 GB free out of 6 GB total (>= 2.5 GB min free)
+        mock_cuda.mem_get_info.return_value = (int(1024**3 * 3.0), int(1024**3 * 6))
 
         # We need to mock VoiceProfileManager.is_authorized here as well
         with patch('engine.profile.manager.VoiceProfileManager.is_authorized', return_value=True):
@@ -306,7 +305,6 @@ class TestPhase5_1_API_Gateway(unittest.TestCase):
     @patch('engine.monitor.resource.torch.cuda')
     def test_api_gpu_unavailable_raises_resource_exhausted(self, mock_cuda):
         """Test that unavailable GPU raises ResourceExhaustedError."""
-        # Mock torch.cuda.is_available() returns False
         mock_cuda.is_available.return_value = False
 
         from engine.exceptions.errors import ResourceExhaustedError
@@ -314,22 +312,21 @@ class TestPhase5_1_API_Gateway(unittest.TestCase):
             self.adapter.synthesize("Hello", {}, {})
             self.fail("Expected ResourceExhaustedError to be raised")
         except ResourceExhaustedError as e:
-            self.assertIn("5.5 GB", str(e))
+            self.assertIn("free VRAM", str(e))
 
     @patch('engine.monitor.resource.torch.cuda')
     def test_api_gpu_over_threshold_raises_resource_exhausted(self, mock_cuda):
-        """Test that GPU over VRAM threshold raises ResourceExhaustedError."""
-        # Mock torch.cuda.is_available() returns True
+        """Test that GPU below free VRAM threshold raises ResourceExhaustedError."""
         mock_cuda.is_available.return_value = True
-        # Mock mem_get_info to show we're over threshold
-        mock_cuda.mem_get_info.return_value = (int(1024**3 * 2), int(1024**3 * 8))
+        # 1.5 GB free out of 6 GB total (< 2.5 GB min free)
+        mock_cuda.mem_get_info.return_value = (int(1024**3 * 1.5), int(1024**3 * 6))
 
         from engine.exceptions.errors import ResourceExhaustedError
         try:
             self.adapter.synthesize("Hello", {}, {})
             self.fail("Expected ResourceExhaustedError to be raised")
         except ResourceExhaustedError as e:
-            self.assertIn("5.5 GB", str(e))
+            self.assertIn("free VRAM", str(e))
 
     # ---- CUDA OOM Recovery Tests ----
 
@@ -338,7 +335,7 @@ class TestPhase5_1_API_Gateway(unittest.TestCase):
     def test_api_cuda_oom_recovery_triggers_cleanup(self, mock_vp, mock_cuda):
         """Test CUDA OOM error triggers _purge_gpu_references and cache clearing."""
         mock_cuda.is_available.return_value = True
-        mock_cuda.mem_get_info.return_value = (int(1024**3 * 2.5), int(1024**3 * 8))
+        mock_cuda.mem_get_info.return_value = (int(1024**3 * 3.0), int(1024**3 * 6))
 
         # Mock _run_inference to raise CUDA OOM error
         with patch.object(self.adapter, '_run_inference', side_effect=RuntimeError("CUDA out of memory")):

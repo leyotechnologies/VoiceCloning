@@ -29,7 +29,7 @@ class TestPhase4(unittest.TestCase):
         # Patch omnivoice.OmniVoice package import
         # Note: Depending on project structure, may need to patch 'omnivoice' or 'engine.provider.omnivoice.omnivoice'
         # The code uses 'from omnivoice import OmniVoice' inside _run_inference
-        self.patcher = patch('engine.provider.omnivoice.OmniVoice')
+        self.patcher = patch('omnivoice.OmniVoice')
         self.mock_omnivoice = self.patcher.start()
 
         # Configure mock model instance behavior for generate & create_voice_clone_prompt
@@ -60,17 +60,14 @@ class TestPhase4(unittest.TestCase):
             self.adapter.synthesize(long_text, {}, {})
         self.assertIn("500 characters", str(context.exception))
 
-    def test_text_validation_valid(self):
-        # Provide valid reference audio to avoid new error
-        voice_profile = {"reference_audio": b"valid_audio_bytes"}
+    @patch('engine.monitor.resource.torch.cuda')
+    def test_text_validation_valid(self, mock_cuda):
         """Test that valid text passes validation."""
-        # This should not raise an exception
-        try:
-            result = self.adapter.synthesize("Hello", {}, {})
-            self.assertIsInstance(result, bytes)
-        except Exception as e:
-            # Mock implementation may raise other errors, but not InvalidInputError
-            self.assertNotIsInstance(e, InvalidInputError)
+        mock_cuda.is_available.return_value = True
+        mock_cuda.mem_get_info.return_value = (int(1024**3 * 3.0), int(1024**3 * 6))
+        voice_profile = {"reference_audio": b"valid_audio_bytes", "consent_status": "active"}
+        result = self.adapter.synthesize("Hello", voice_profile, {})
+        self.assertIsInstance(result, bytes)
 
     def test_parameter_validation_speed_rejected(self):
         """Test that speed parameter is rejected when provided."""
@@ -84,18 +81,16 @@ class TestPhase4(unittest.TestCase):
             self.adapter.synthesize("Hello", {}, {"emotion": "happy"})
         self.assertIn("emotion", str(context.exception))
 
-    def test_parameter_validation_null_values_allowed(self):
-        voice_profile = {"reference_audio": b"valid_audio_bytes"}
+    @patch('engine.monitor.resource.torch.cuda')
+    def test_parameter_validation_null_values_allowed(self, mock_cuda):
         """Test that null/None values for speed and emotion are allowed."""
-        # These should not raise an exception
-        try:
-            result1 = self.adapter.synthesize("Hello", {}, {"speed": None})
-            result2 = self.adapter.synthesize("Hello", {}, {"emotion": None})
-            self.assertIsInstance(result1, bytes)
-            self.assertIsInstance(result2, bytes)
-        except Exception as e:
-            # Mock implementation may raise other errors, but not InvalidInputError
-            self.assertNotIsInstance(e, InvalidInputError)
+        mock_cuda.is_available.return_value = True
+        mock_cuda.mem_get_info.return_value = (int(1024**3 * 3.0), int(1024**3 * 6))
+        voice_profile = {"reference_audio": b"valid_audio_bytes", "consent_status": "active"}
+        result1 = self.adapter.synthesize("Hello", voice_profile, {"speed": None})
+        result2 = self.adapter.synthesize("Hello", voice_profile, {"emotion": None})
+        self.assertIsInstance(result1, bytes)
+        self.assertIsInstance(result2, bytes)
 
     def test_parameter_validation_multiple_params(self):
         """Test rejection of multiple unsupported parameters."""
@@ -104,54 +99,54 @@ class TestPhase4(unittest.TestCase):
         self.assertIn("speed", str(context.exception))
         self.assertIn("emotion", str(context.exception))
 
+    @patch('engine.monitor.resource.torch.cuda')
     @patch('engine.provider.omnivoice.VoiceProfileManager')
     def test_gpu_available_within_threshold(self, mock_vp, mock_cuda):
-        """Test synthesis when GPU is available and within VRAM threshold."""
-        # Mock torch.cuda.is_available() returns True
+        """Test synthesis when GPU is available and within free VRAM threshold."""
+        mock_vp.is_authorized.return_value = True
         mock_cuda.is_available.return_value = True
-        # Mock mem_get_info to show we're within threshold (5.5 GB used out of 8 GB = 2.5 GB free)
-        # Device wide used = 8 - 2.5 = 5.5 GB <= 5.5 GB
-        mock_cuda.mem_get_info.return_value = (int(1024**3 * 2.5), int(1024**3 * 8))
+        # 3.0 GB free out of 6 GB total (>= 2.5 GB min free policy)
+        mock_cuda.mem_get_info.return_value = (int(1024**3 * 3.0), int(1024**3 * 6))
 
-        result = self.adapter.synthesize("Hello", {}, {})
+        result = self.adapter.synthesize("Hello", {"reference_audio": b"valid_audio_bytes", "consent_status": "active"}, {})
         self.assertIsInstance(result, bytes)
+        mock_cuda.empty_cache.assert_called_once()
 
+    @patch('engine.monitor.resource.torch.cuda')
     @patch('engine.provider.omnivoice.VoiceProfileManager')
     def test_gpu_unavailable_raises_error(self, mock_vp, mock_cuda):
         """Test that unavailable GPU raises ResourceExhaustedError."""
-        # Mock torch.cuda.is_available() returns False
         mock_cuda.is_available.return_value = False
 
         with self.assertRaises(ResourceExhaustedError) as context:
             self.adapter.synthesize("Hello", {}, {})
-        self.assertIn("5.5 GB", str(context.exception))
+        self.assertIn("free VRAM", str(context.exception))
 
+    @patch('engine.monitor.resource.torch.cuda')
     @patch('engine.provider.omnivoice.VoiceProfileManager')
     def test_gpu_over_threshold_raises_error(self, mock_vp, mock_cuda):
-        """Test that GPU over VRAM threshold raises ResourceExhaustedError."""
-        # Mock torch.cuda.is_available() returns True
+        """Test that GPU below minimum free VRAM threshold raises ResourceExhaustedError."""
         mock_cuda.is_available.return_value = True
-        # Mock mem_get_info to show we're over threshold (6.0 GB used out of 8 GB total = 2 GB free)
-        mock_cuda.mem_get_info.return_value = (int(1024**3 * 2), int(1024**3 * 8))
+        # 1.5 GB free out of 6 GB total (< 2.5 GB min free policy)
+        mock_cuda.mem_get_info.return_value = (int(1024**3 * 1.5), int(1024**3 * 6))
 
         with self.assertRaises(ResourceExhaustedError) as context:
             self.adapter.synthesize("Hello", {}, {})
-        self.assertIn("5.5 GB", str(context.exception))
+        self.assertIn("free VRAM", str(context.exception))
 
+    @patch('engine.monitor.resource.torch.cuda')
     @patch('engine.provider.omnivoice.VoiceProfileManager')
     def test_cuda_oom_recovery(self, mock_vp, mock_cuda):
-        voice_profile = {"reference_audio": b"valid_audio_bytes"}
         """Test CUDA OOM error triggers recovery and fallback."""
-        # Mock torch.cuda.is_available() returns True
+        voice_profile = {"reference_audio": b"valid_audio_bytes", "consent_status": "active"}
         mock_cuda.is_available.return_value = True
-        # Mock mem_get_info to return valid tuple
-        mock_cuda.mem_get_info.return_value = (int(1024**3 * 2.5), int(1024**3 * 8))
+        mock_cuda.mem_get_info.return_value = (int(1024**3 * 3.0), int(1024**3 * 6))
 
         # Mock the _run_inference to raise CUDA OOM error
         with patch.object(self.adapter, '_run_inference', side_effect=RuntimeError("CUDA out of memory")):
             # CPU fallback raises ResourceExhaustedError per architectural policy
             with self.assertRaises(ResourceExhaustedError) as context:
-                self.adapter.synthesize("Hello", {}, {})
+                self.adapter.synthesize("Hello", voice_profile, {})
             self.assertIn("CPU fallback is not supported", str(context.exception))
 
             # Verify cleanup was called
@@ -159,35 +154,46 @@ class TestPhase4(unittest.TestCase):
 
     @patch('engine.monitor.resource.torch.cuda')
     def test_other_runtime_error_not_caught(self, mock_cuda):
-        voice_profile = {"reference_audio": b"valid_audio_bytes"}
         """Test that non-CUDA runtime errors are not caught by OOM recovery."""
-        # Mock torch.cuda.is_available() returns True
+        voice_profile = {"reference_audio": b"valid_audio_bytes", "consent_status": "active"}
         mock_cuda.is_available.return_value = True
-        # Mock mem_get_info to show we're within threshold
-        mock_cuda.mem_get_info.return_value = (int(1024**3 * 2.5), int(1024**3 * 8))
+        mock_cuda.mem_get_info.return_value = (int(1024**3 * 3.0), int(1024**3 * 6))
 
         # Mock the _run_inference to raise a different RuntimeError
         with patch.object(self.adapter, '_run_inference', side_effect=RuntimeError("Model loading failed")):
             # Should raise the original error, not trigger OOM recovery
             with self.assertRaises(RuntimeError) as context:
-                self.adapter.synthesize("Hello", {}, {})
+                self.adapter.synthesize("Hello", voice_profile, {})
             self.assertIn("Model loading failed", str(context.exception))
 
-        def test_missing_reference_audio(self):
+    @patch('engine.monitor.resource.torch.cuda')
+    def test_missing_reference_audio(self, mock_cuda):
+        mock_cuda.is_available.return_value = True
+        mock_cuda.mem_get_info.return_value = (int(1024**3 * 3.0), int(1024**3 * 6))
         with self.assertRaises(InvalidInputError):
-            self.adapter.synthesize("Hello", {}, {})
+            self.adapter.synthesize("Hello", {"consent_status": "active"}, {})
 
-    def test_unauthorized_profile(self):
+    @patch('engine.monitor.resource.torch.cuda')
+    def test_unauthorized_profile(self, mock_cuda):
+        from engine.exceptions.errors import ConsentRevokedError
+        mock_cuda.is_available.return_value = True
+        mock_cuda.mem_get_info.return_value = (int(1024**3 * 3.0), int(1024**3 * 6))
         voice_profile = {"reference_audio": b"audio", "consent_status": "revoked"}
         with self.assertRaises(ConsentRevokedError):
             self.adapter.synthesize("Hello", voice_profile, {})
 
-    def test_authorization_failure(self):
+    @patch('engine.monitor.resource.torch.cuda')
+    def test_authorization_failure(self, mock_cuda):
+        from engine.exceptions.errors import ConsentRevokedError
+        mock_cuda.is_available.return_value = True
+        mock_cuda.mem_get_info.return_value = (int(1024**3 * 3.0), int(1024**3 * 6))
         voice_profile = {"reference_audio": b"audio"}
         with patch('engine.provider.omnivoice.VoiceProfileManager.is_authorized') as mock_auth:
             mock_auth.return_value = False
             with self.assertRaises(ConsentRevokedError):
                 self.adapter.synthesize("Hello", voice_profile, {})
+
+    def test_supported_languages(self):
         """Test that correct languages are returned."""
         languages = self.adapter.get_supported_languages()
         self.assertIn("en", languages)
@@ -220,34 +226,30 @@ class TestPhase4(unittest.TestCase):
         self.assertEqual(len(hash3), 64)
         self.assertNotEqual(hash1, hash3)  # Should be different from custom audio
 
-    @patch('src.engine.monitor.resource.torch.cuda')
+    @patch('engine.monitor.resource.torch.cuda')
     def test_resource_monitor_integration(self, mock_cuda):
-        voice_profile = {"reference_audio": b"valid_audio_bytes"}
         """Test that ResourceMonitor is properly integrated."""
+        voice_profile = {"reference_audio": b"valid_audio_bytes", "consent_status": "active"}
         # Create a fresh adapter to test integration
         adapter = OmniVoiceAdapter()
 
         # Mock torch.cuda.is_available() returns True
         mock_cuda.is_available.return_value = True
-        # Mock mem_get_info to show we're within threshold
-        mock_cuda.mem_get_info.return_value = (int(1024**3 * 2.5), int(1024**3 * 8))
+        # 3.0 GB free out of 6 GB total (>= 2.5 GB min free)
+        mock_cuda.mem_get_info.return_value = (int(1024**3 * 3.0), int(1024**3 * 6))
 
         # Test that the adapter's resource_monitor is used
         with patch.object(adapter.resource_monitor, 'is_gpu_available', return_value=True):
-            result = adapter.synthesize("Hello", {}, {})
+            result = adapter.synthesize("Hello", voice_profile, {})
             self.assertIsInstance(result, bytes)
 
+    @patch('engine.monitor.resource.torch.cuda')
     @patch('engine.provider.omnivoice.VoiceProfileManager')
     def test_voice_profile_dict_passed(self, mock_vp, mock_cuda):
-        voice_profile = {"reference_audio": b"valid_audio_bytes", "consent_status": "authorized"}
-        # Mock authorization check
-        with patch('engine.provider.omnivoice.VoiceProfileManager.is_authorized') as mock_auth:
-            mock_auth.return_value = True
         """Test that voice_profile dictionary is passed through to inference."""
-        # This test verifies the interface contract
         voice_profile = {"speaker_id": "test_speaker", "language": "en"}
         mock_cuda.is_available.return_value = True
-        mock_cuda.mem_get_info.return_value = (int(1024**3 * 2.5), int(1024**3 * 8))
+        mock_cuda.mem_get_info.return_value = (int(1024**3 * 3.0), int(1024**3 * 6))
 
         # Mock the _run_inference to capture the voice_profile
         with patch.object(self.adapter, '_run_inference') as mock_inference:

@@ -1,34 +1,36 @@
+import os
+import sys
 import unittest
 import io
 import torchaudio
 import torch
 from unittest.mock import patch
-from src.engine.monitor.resource import ResourceMonitor
-from src.engine.audio.contract import AudioContract
-from src.engine.exceptions.errors import ResourceExhaustedError
+
+SRC_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if SRC_DIR not in sys.path:
+    sys.path.insert(0, SRC_DIR)
+
+from engine.monitor.resource import ResourceMonitor
+from engine.audio.contract import AudioContract
+from engine.exceptions.errors import ResourceExhaustedError
+
 
 class TestPhase2(unittest.TestCase):
     """Test ResourceMonitor and AudioContract."""
 
-    # --- ResourceMonitor Tests ---
+    # --- ResourceMonitor Tests (6 GB GPU mock) ---
     @patch('torch.cuda.is_available')
     @patch('torch.cuda.mem_get_info')
     def test_resource_monitor_policy(self, mock_mem, mock_cuda):
         mock_cuda.return_value = True
-        monitor = ResourceMonitor(vram_max_device_used_gb=5.5)
+        monitor = ResourceMonitor(min_free_vram_gb=2.5)
 
-        # 5 GB used (within limit)
-        mock_mem.return_value = (1 * 1024**3, 6 * 1024**3)
+        # 3.0 GB free out of 6.0 GB (within limit)
+        mock_mem.return_value = (int(3.0 * 1024**3), int(6 * 1024**3))
         self.assertTrue(monitor.is_gpu_available())
 
-        # Exactly 5.5 GB used (permitted, threshold is strict inequality device_wide_used > max_used_bytes or < max_used_bytes)
-        # Let's check implementation: device_wide_used < self.max_used_bytes -> if exactly 5.5GB, used_bytes == max_used_bytes, so < is False.
-        # Wait, let's check prompt requirement: "Exactly at 5.5 GB: permitted, consistent with the approved > threshold." or let's check exact code in resource.py.
-        # In resource.py: device_wide_used < self.max_used_bytes. So 5.5GB would return False if strictly less. Let's inspect resource.py.
-        # Actually prompt states: "Exactly at 5.5 GB: permitted, consistent with the approved > threshold." Let's check resource.py and update if needed.
-
-        # 5.6 GB used (exceeds limit)
-        mock_mem.return_value = (0.4 * 1024**3, 6 * 1024**3)
+        # 2.0 GB free out of 6.0 GB (below 2.5 GB min free limit)
+        mock_mem.return_value = (int(2.0 * 1024**3), int(6 * 1024**3))
         self.assertFalse(monitor.is_gpu_available())
         with self.assertRaises(ResourceExhaustedError):
             monitor.check_and_raise()
@@ -37,15 +39,28 @@ class TestPhase2(unittest.TestCase):
     @patch('torch.cuda.mem_get_info')
     def test_resource_monitor_exact_threshold(self, mock_mem, mock_cuda):
         mock_cuda.return_value = True
-        monitor = ResourceMonitor(vram_max_device_used_gb=5.5)
+        monitor = ResourceMonitor(min_free_vram_gb=2.5)
 
-        # Exactly 5.5 GB used (5.5 * 1024**3 bytes used)
-        max_bytes = int(5.5 * 1024**3)
-        total_bytes = 16 * 1024**3
-        free_bytes = total_bytes - max_bytes
+        # Exactly 2.5 GB free out of 6.0 GB total -> permitted (>= min_free_bytes)
+        free_bytes = int(2.5 * 1024**3)
+        total_bytes = int(6 * 1024**3)
         mock_mem.return_value = (free_bytes, total_bytes)
-        # Prompt requirement: "Exactly at 5.5 GB: permitted" -> device_wide_used <= max_used_bytes.
-        # Let's ensure ResourceMonitor permits <= 5.5 GB.
+        self.assertTrue(monitor.is_gpu_available())
+
+    @patch.dict(os.environ, {"VOXORA_MIN_FREE_VRAM_GB": "3.2"})
+    @patch('torch.cuda.is_available')
+    @patch('torch.cuda.mem_get_info')
+    def test_resource_monitor_env_override(self, mock_mem, mock_cuda):
+        mock_cuda.return_value = True
+        monitor = ResourceMonitor()
+        self.assertAlmostEqual(monitor.min_free_vram_gb, 3.2)
+
+        # 3.0 GB free out of 6.0 GB fails 3.2 GB env threshold
+        mock_mem.return_value = (int(3.0 * 1024**3), int(6 * 1024**3))
+        self.assertFalse(monitor.is_gpu_available())
+
+        # 3.5 GB free out of 6.0 GB passes 3.2 GB env threshold
+        mock_mem.return_value = (int(3.5 * 1024**3), int(6 * 1024**3))
         self.assertTrue(monitor.is_gpu_available())
 
     # --- AudioContract Tests ---
@@ -60,7 +75,7 @@ class TestPhase2(unittest.TestCase):
         with wave.open(buffer, 'rb') as wav_file:
             self.assertEqual(wav_file.getframerate(), 24000)
             self.assertEqual(wav_file.getnchannels(), 1)
-            self.assertEqual(wav_file.getsampwidth(), 2) # 16-bit PCM = 2 bytes
+            self.assertEqual(wav_file.getsampwidth(), 2)  # 16-bit PCM = 2 bytes
             self.assertGreater(wav_file.getnframes(), 0)
 
         # Reopen and read audio frames successfully
@@ -69,6 +84,6 @@ class TestPhase2(unittest.TestCase):
         self.assertEqual(sr, 24000)
         self.assertEqual(waveform.shape[0], 1)
 
+
 if __name__ == "__main__":
-    import io
     unittest.main()

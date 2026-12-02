@@ -1,13 +1,18 @@
 """Unit tests for Voice Profile Manager - Phase 3."""
 
+import os
+import sys
 import unittest
 import tempfile
 import shutil
-import os
 from pathlib import Path
 
-from src.engine.profile.manager import VoiceProfileManager, ConsentRevokedError
-from src.engine.profile.storage import SecureStorage
+SRC_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if SRC_DIR not in sys.path:
+    sys.path.insert(0, SRC_DIR)
+
+from engine.profile.manager import VoiceProfileManager, ConsentRevokedError
+from engine.profile.storage import SecureStorage
 
 
 class TestPhase3(unittest.TestCase):
