@@ -18,24 +18,6 @@ class SecureStorage:
         """
         self.storage_dir = Path(storage_dir)
 
-import os
-import json
-import shutil
-from pathlib import Path
-from typing import Optional
-
-
-class SecureStorage:
-    """Manages secure local storage for profile data."""
-
-    def __init__(self, storage_dir: str):
-        """Initialize secure storage.
-
-        Args:
-            storage_dir: The root directory for profile storage.
-        """
-        self.storage_dir = Path(storage_dir)
-
     def delete_profile_data(self, profile_id: str) -> bool:
         """Delete all data associated with a profile.
 

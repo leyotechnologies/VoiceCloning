@@ -9,6 +9,7 @@ import secrets
 from datetime import datetime
 import hashlib
 
+from engine.exceptions.errors import ConsentRevokedError
 from engine.profile.storage import SecureStorage
 
 
