@@ -102,21 +102,22 @@ class OmniVoiceAdapter(VoiceProvider):
                 raise ModelLoadingError(f"Failed to load OmniVoice model from {model_path}: {e}")
 
         try:
-            prompt = self.model.create_voice_clone_prompt(
-                ref_audio=ref_audio,
-                ref_text=voice_profile.get("reference_text"),
-                preprocess_prompt=True
-            )
+            with torch.inference_mode():
+                prompt = self.model.create_voice_clone_prompt(
+                    ref_audio=ref_audio,
+                    ref_text=voice_profile.get("reference_text"),
+                    preprocess_prompt=True
+                )
 
-            audio_arrays = self.model.generate(
-                text=text,
-                voice_clone_prompt=prompt,
-                language=language,
-                num_step=32,
-                guidance_scale=2.0,
-                denoise=True,
-                postprocess_output=True
-            )
+                audio_arrays = self.model.generate(
+                    text=text,
+                    voice_clone_prompt=prompt,
+                    language=language,
+                    num_step=32,
+                    guidance_scale=2.0,
+                    denoise=True,
+                    postprocess_output=True
+                )
 
             if not audio_arrays or len(audio_arrays) == 0:
                 raise InvalidInputError("OmniVoice generation returned empty audio output.")
