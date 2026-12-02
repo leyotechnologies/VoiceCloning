@@ -3,8 +3,9 @@ import sys
 import unittest
 import os
 
-# Add src to python path
-sys.path.append(os.path.join(os.getcwd(), 'src'))
+project_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, project_root)
+sys.path.insert(0, os.path.join(project_root, 'src'))
 
 from src.tests.test_phase_1 import TestCoreAbstraction
 
