@@ -63,6 +63,13 @@ class TestPhase2(unittest.TestCase):
         mock_mem.return_value = (int(3.5 * 1024**3), int(6 * 1024**3))
         self.assertTrue(monitor.is_gpu_available())
 
+        # When model is already loaded, only min_free_vram_loaded_gb (0.75 GB default) is required
+        mock_mem.return_value = (int(1.2 * 1024**3), int(6 * 1024**3))
+        self.assertFalse(monitor.is_gpu_available(model_loaded=False))
+        self.assertTrue(monitor.is_gpu_available(model_loaded=True))
+        mock_mem.return_value = (int(0.4 * 1024**3), int(6 * 1024**3))
+        self.assertFalse(monitor.is_gpu_available(model_loaded=True))
+
     # --- AudioContract Tests ---
     def test_audio_normalization_and_wav_header(self):
         """Verify normalization outputs correct WAV header and format."""

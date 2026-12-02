@@ -57,9 +57,15 @@ class OmniVoiceAdapter(VoiceProvider):
 
         # 3. Resource check and OOM recovery
         try:
-            if not self.resource_monitor.is_gpu_available():
+            model_loaded = self.model is not None
+            if not self.resource_monitor.is_gpu_available(model_loaded=model_loaded):
+                req_gb = (
+                    self.resource_monitor.min_free_vram_loaded_gb
+                    if model_loaded
+                    else self.resource_monitor.min_free_vram_gb
+                )
                 raise ResourceExhaustedError(
-                    f"GPU resources insufficient - free VRAM below {self.resource_monitor.min_free_vram_gb} GB policy threshold"
+                    f"GPU resources insufficient - free VRAM below {req_gb} GB policy threshold"
                 )
 
             if profile_manager is not None:
@@ -129,11 +135,14 @@ class OmniVoiceAdapter(VoiceProvider):
         try:
             with torch.inference_mode():
                 if prompt is None:
+                    had_asr_pipe = getattr(self.model, "_asr_pipe", None) is not None
                     prompt = self.model.create_voice_clone_prompt(
                         ref_audio=ref_audio,
                         ref_text=voice_profile.get("reference_text"),
                         preprocess_prompt=True,
                     )
+                    if not had_asr_pipe and getattr(self.model, "_asr_pipe", None) is not None:
+                        self.model._asr_pipe = None
                     if cache_key is not None:
                         self._prompt_cache[cache_key] = prompt
 
