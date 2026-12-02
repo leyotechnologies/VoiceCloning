@@ -52,9 +52,19 @@ class SpeakerSimilarityScorer:
         return waveform
 
     @torch.no_grad()
-    def extract_embedding(self, audio_path: Union[str, Path]) -> torch.Tensor:
-        """Return L2-normalized x-vector speaker embedding for an audio file."""
-        waveform = self.load_audio_16k(audio_path)
+    def extract_embedding_from_array(
+        self, waveform: np.ndarray, sample_rate: int = TARGET_SAMPLE_RATE
+    ) -> torch.Tensor:
+        """Return L2-normalized x-vector speaker embedding from an in-memory waveform."""
+        if waveform.ndim > 1:
+            waveform = np.mean(waveform, axis=1)
+        if waveform.dtype != np.float32:
+            waveform = waveform.astype(np.float32)
+        if sample_rate != TARGET_SAMPLE_RATE:
+            tensor = torch.from_numpy(waveform)
+            waveform = torchaudio.functional.resample(
+                tensor, orig_freq=sample_rate, new_freq=TARGET_SAMPLE_RATE
+            ).numpy()
         inputs = self.feature_extractor(
             [waveform],
             sampling_rate=TARGET_SAMPLE_RATE,
@@ -65,6 +75,12 @@ class SpeakerSimilarityScorer:
         outputs = self.model(**inputs)
         embeddings = F.normalize(outputs.embeddings, p=2, dim=-1)
         return embeddings[0]
+
+    @torch.no_grad()
+    def extract_embedding(self, audio_path: Union[str, Path]) -> torch.Tensor:
+        """Return L2-normalized x-vector speaker embedding for an audio file."""
+        waveform = self.load_audio_16k(audio_path)
+        return self.extract_embedding_from_array(waveform, TARGET_SAMPLE_RATE)
 
     def cosine_similarity(
         self, audio_a: Union[str, Path], audio_b: Union[str, Path]

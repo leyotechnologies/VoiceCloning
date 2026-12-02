@@ -256,6 +256,64 @@ class TestPhase5_1_HTTP_Integration(unittest.TestCase):
         # Should trigger ValueError in get_profile -> HTTPException 404
         self.assertEqual(response.status_code, 404)
 
+    def test_profile_http_lifecycle(self):
+        """Test POST /profiles, GET /profiles, GET /profiles/{id}, POST /revoke, and DELETE /profiles/{id}."""
+        import base64
+        import io
+        import soundfile as sf
+
+        key_b64 = base64.b64encode(os.urandom(32)).decode("ascii")
+        t = np.linspace(0, 5.5, int(5.5 * 16000), endpoint=False, dtype=np.float32)
+        wav_buf = io.BytesIO()
+        sf.write(wav_buf, (0.25 * np.sin(2 * np.pi * 220 * t)).astype(np.float32), 16000, format="WAV", subtype="PCM_16")
+        wav_bytes = wav_buf.getvalue()
+
+        def fake_embed(mono, sr):
+            v = np.ones(512, dtype=np.float32)
+            return v / np.linalg.norm(v)
+
+        mgr = VoiceProfileManager(storage_dir=self.temp_dir, embedding_fn=fake_embed)
+        with patch.dict(os.environ, {"VOXORA_MASTER_KEY": key_b64}), \
+             patch("api.app.voice_profile_manager", mgr):
+            resp = self.client.post(
+                "/profiles",
+                files={"file": ("ref.wav", wav_bytes, "audio/wav")},
+                data={
+                    "name": "HTTP Profile",
+                    "subject_type": "self",
+                    "statement_version": "v1.0",
+                    "scope": '["tts_synthesis"]',
+                    "notes": "http test",
+                },
+            )
+            self.assertEqual(resp.status_code, 201, resp.text)
+            created = resp.json()
+            pid = created["profile_id"]
+            self.assertEqual(created["status"], "active")
+
+            list_resp = self.client.get("/profiles")
+            self.assertEqual(list_resp.status_code, 200)
+            self.assertIn(pid, [p["profile_id"] for p in list_resp.json()["profiles"]])
+
+            get_resp = self.client.get(f"/profiles/{pid}")
+            self.assertEqual(get_resp.status_code, 200)
+            self.assertEqual(get_resp.json()["name"], "HTTP Profile")
+
+            rev_resp = self.client.post(f"/profiles/{pid}/revoke")
+            self.assertEqual(rev_resp.status_code, 200)
+            self.assertEqual(rev_resp.json()["status"], "revoked")
+
+            # Synthesize on revoked profile must return 403
+            synth_resp = self.client.post(
+                "/synthesize",
+                json={"text": "Hello", "voice_profile_id": pid, "params": {}},
+            )
+            self.assertEqual(synth_resp.status_code, 403)
+
+            del_resp = self.client.delete(f"/profiles/{pid}")
+            self.assertEqual(del_resp.status_code, 200)
+            self.assertEqual(del_resp.json()["status"], "revoked")
+
 
 if __name__ == "__main__":
     unittest.main()

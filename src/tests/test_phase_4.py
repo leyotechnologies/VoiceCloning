@@ -205,26 +205,39 @@ class TestPhase4(unittest.TestCase):
         self.assertFalse(self.adapter.supports_streaming())
 
     def test_reference_audio_hashing(self):
-        # Test valid audio hashing
-        custom_audio = b"valid_audio_data"
-        hash1 = OmniVoiceAdapter._hash_reference_audio(custom_audio)
-        self.assertEqual(len(hash1), 64)
-
-        # Test missing audio raises error
-        with self.assertRaises(InvalidInputError):
-            OmniVoiceAdapter._hash_reference_audio()
         """Test SHA-256 hashing of reference audio."""
-        # Test with custom audio
         custom_audio = b"test audio data"
         hash1 = OmniVoiceAdapter._hash_reference_audio(custom_audio)
         hash2 = OmniVoiceAdapter._hash_reference_audio(custom_audio)
         self.assertEqual(hash1, hash2)
-        self.assertEqual(len(hash1), 64)  # SHA-256 produces 64 character hex string
+        self.assertEqual(len(hash1), 64)
 
-        # Test with None (should use placeholder)
-        hash3 = OmniVoiceAdapter._hash_reference_audio(None)
-        self.assertEqual(len(hash3), 64)
-        self.assertNotEqual(hash1, hash3)  # Should be different from custom audio
+        # Missing / None audio raises InvalidInputError
+        with self.assertRaises(InvalidInputError):
+            OmniVoiceAdapter._hash_reference_audio()
+        with self.assertRaises(InvalidInputError):
+            OmniVoiceAdapter._hash_reference_audio(None)
+
+    @patch('engine.monitor.resource.torch.cuda')
+    def test_prompt_caching_and_invalidation(self, mock_cuda):
+        """Test in-memory prompt caching per (profile_id, model_version) and invalidation."""
+        mock_cuda.is_available.return_value = True
+        mock_cuda.mem_get_info.return_value = (int(1024**3 * 3.0), int(1024**3 * 6))
+        self.mock_model_instance.create_voice_clone_prompt.return_value = MagicMock()
+
+        voice_profile = {
+            "profile_id": "cached-profile-id-1234",
+            "reference_audio": b"valid_audio_bytes",
+            "consent_status": "active",
+            "status": "active",
+        }
+        self.adapter.synthesize("First call", voice_profile, {})
+        self.adapter.synthesize("Second call", voice_profile, {})
+        self.assertEqual(self.mock_model_instance.create_voice_clone_prompt.call_count, 1)
+
+        self.adapter.invalidate_prompt("cached-profile-id-1234")
+        self.adapter.synthesize("Third call", voice_profile, {})
+        self.assertEqual(self.mock_model_instance.create_voice_clone_prompt.call_count, 2)
 
     @patch('engine.monitor.resource.torch.cuda')
     def test_resource_monitor_integration(self, mock_cuda):

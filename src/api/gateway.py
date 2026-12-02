@@ -62,6 +62,7 @@ def map_error_to_response(error: VoiceEngineError) -> Dict[str, Any]:
 
     mapping = {
         "InvalidInputError": "INVALID_INPUT",
+        "ConsentError": "CONSENT_REQUIRED",
         "ConsentRevokedError": "CONSENT_REVOKED",
         "ResourceExhaustedError": "RESOURCE_EXHAUSTED",
         "ModelLoadingError": "MODEL_LOADING_FAILED",
@@ -120,20 +121,30 @@ class SynthesizeRequest:
         self,
         text: str,
         voice_profile: Dict[str, Any],
-        params: Dict[str, Any],
+        params: Optional[Dict[str, Any]],
+        adapter: Optional[OmniVoiceAdapter] = None,
+        profile_manager: Optional[Any] = None,
     ):
         self.text = text
         self.voice_profile = voice_profile
-        self.params = params
+        self.params = params or {}
+        self.adapter = adapter
+        self.profile_manager = profile_manager
 
     def execute(self) -> Tuple[Optional[Dict[str, Any]], Optional[bytes]]:
         """Execute synthesis, returning (error_response, audio_bytes)."""
-        from engine.provider.omnivoice import OmniVoiceAdapter
-
-        adapter = OmniVoiceAdapter()
+        adapter = self.adapter if self.adapter is not None else OmniVoiceAdapter()
 
         try:
-            audio_bytes = adapter.synthesize(self.text, self.voice_profile, self.params)
+            if self.profile_manager is not None:
+                audio_bytes = adapter.synthesize(
+                    self.text,
+                    self.voice_profile,
+                    self.params,
+                    profile_manager=self.profile_manager,
+                )
+            else:
+                audio_bytes = adapter.synthesize(self.text, self.voice_profile, self.params)
             return None, audio_bytes
         except VoiceEngineError as e:
             response = map_error_to_response(e)

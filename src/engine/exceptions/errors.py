@@ -16,8 +16,18 @@ class ResourceExhaustedError(VoiceEngineError):
     pass
 
 
-class ConsentRevokedError(VoiceEngineError):
+class ConsentError(VoiceEngineError):
+    """Raised when voice profile consent is missing or invalid."""
+    pass
+
+
+class ConsentRevokedError(ConsentError):
     """Raised when voice profile consent has been revoked."""
+    pass
+
+
+class ProfileEncryptionError(VoiceEngineError):
+    """Raised when profile encryption key or ciphertext verification fails."""
     pass
 
 
