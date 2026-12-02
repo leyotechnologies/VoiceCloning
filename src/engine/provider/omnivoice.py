@@ -52,9 +52,11 @@ class OmniVoiceAdapter(VoiceProvider):
 
         # 3. Resource check and OOM recovery
         try:
-            # Check GPU availability and VRAM usage
+            # Check GPU availability and minimum free VRAM
             if not self.resource_monitor.is_gpu_available():
-                raise ResourceExhaustedError("GPU resources insufficient - device-wide VRAM usage exceeds 5.5 GB policy threshold")
+                raise ResourceExhaustedError(
+                    f"GPU resources insufficient - free VRAM below {self.resource_monitor.min_free_vram_gb} GB policy threshold"
+                )
 
             # Attempt synthesis
             return self._run_inference(text, voice_profile)
@@ -147,6 +149,9 @@ class OmniVoiceAdapter(VoiceProvider):
             if isinstance(e, (InvalidInputError, ConsentRevokedError, ModelLoadingError, ResourceExhaustedError)):
                 raise e
             raise RuntimeError(f"OmniVoice inference failed: {e}") from e
+        finally:
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
 
     def _purge_gpu_references(self):
         """Clear GPU references to model and tokenizer."""
