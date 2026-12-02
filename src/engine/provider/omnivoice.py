@@ -150,7 +150,7 @@ class OmniVoiceAdapter(VoiceProvider):
                 raise e
             raise RuntimeError(f"OmniVoice inference failed: {e}") from e
         finally:
-            if torch.cuda.is_available():
+            if hasattr(torch.cuda, "empty_cache"):
                 torch.cuda.empty_cache()
 
     def _purge_gpu_references(self):
