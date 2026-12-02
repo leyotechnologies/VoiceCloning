@@ -4,7 +4,63 @@ Welcome! **VOXORA** is an AI voice-cloning tool that runs on your own computer.
 You give it a short, clear recording of someone's voice (with their permission), and it can speak new written sentences in that same voice.
 
 > **Current Status:** The core voice engine is working and verified (`stage-1c-verified`), and the code is live on GitHub.  
-> For the full Excel task sheet, open [`docs/VOXORA_Project_Tracker.xlsx`](docs/VOXORA_Project_Tracker.xlsx) (or [`docs/VOXORA_Project_Tracker.csv`](docs/VOXORA_Project_Tracker.csv)).
+> **Target Deadline:** `2026-12-13` · For the full task sheet, open [`docs/VOXORA_Project_Tracker.xlsx`](docs/VOXORA_Project_Tracker.xlsx) or [`docs/VOXORA_Project_Tracker.csv`](docs/VOXORA_Project_Tracker.csv).
+
+---
+
+## Live Project Progress & Team Scoreboard
+
+### Overall Progress Bars
+| Metric | Visual Progress | Count |
+| :--- | :--- | :--- |
+| **Project Stages Completed** | `██████░░░░░░░░░░░░░░` **27%** | **3 / 11** stages done (`1` next up, `7` upcoming) |
+| **Tracker Tasks Completed** | `██░░░░░░░░░░░░░░░░░░` **10%** | **7 / 73** tasks done (`66` open to claim!) |
+| **Master Features Verified** | `███░░░░░░░░░░░░░░░░░` **15%** | **19 / 129** verified (`16` partial, `94` not started) |
+
+### Visual Stage Map
+```mermaid
+flowchart LR
+    S0["Stage 0: Setup (Done)"] --> S1["Stage 1/1B: Baseline (Done)"]
+    S1 --> S1C["Stage 1C: Real Engine (Done)"]
+    S1C --> S2["Stage 2: Tamil Eval (NEXT)"]
+    S2 --> S3["Stage 3: Streaming"]
+    S3 --> S4["Stage 4: Tamil Text"]
+    S4 --> S5["Stage 5: Experiments"]
+    S5 --> S6["Stage 6: Controls"]
+    S6 --> S7["Stage 7: Voice Agent & UI"]
+    S7 --> S8["Stage 8: Listening Test"]
+    S8 --> S9["Stage 9: v0.1.0 Release"]
+
+    style S0 fill:#2ecc71,stroke:#1e8449,color:#ffffff
+    style S1 fill:#2ecc71,stroke:#1e8449,color:#ffffff
+    style S1C fill:#2ecc71,stroke:#1e8449,color:#ffffff
+    style S2 fill:#f39c12,stroke:#b9770e,color:#ffffff
+```
+
+### Stage-by-Stage Breakdown
+| Stage | Goal (Plain English) | Progress | Status |
+| :--- | :--- | :--- | :--- |
+| **Stage 0** | Setup Python, AI model & first English/Tamil clips | `██████████` **100%** | **Done** (`Santhosh`) |
+| **Stage 1 / 1B** | Real 6 GB GPU checks, working similarity score, fixed tests | `██████████` **100%** | **Done** (`Santhosh`) |
+| **Stage 1C** | 5x speed fix, AES-256 encryption, consent rules, API & GPU tests | `██████████` **100%** | **Done** (`Santhosh`) |
+| **WS0 (GitHub)** | Repo created, code pushed & team setup (`1 / 6` tasks done) | `██░░░░░░░░` **17%** | **In Progress** (`Gokul / Santhosh` on `T0.1`) |
+| **Stage 2** | Pick Tamil speech checker, scorecard & voice tests `003-005` | `░░░░░░░░░░` **0%** | **Next Up** *(Claim a task!)* |
+| **Stage 3** | Stream speech sentence-by-sentence & faster server startup | `░░░░░░░░░░` **0%** | Open |
+| **Stage 4** | Clean numbers/dates & convert Tanglish to Tamil script | `░░░░░░░░░░` **0%** | Open |
+| **Stage 5** | Full voice experiments (length, noise, comparison charts) | `░░░░░░░░░░` **0%** | Open |
+| **Stage 6** | Speaking pace & emotion controls | `░░░░░░░░░░` **0%** | Open |
+| **Stage 7** | Web dashboard & live mic-to-voice AI assistant | `░░░░░░░░░░` **0%** | Open |
+| **Stage 8** | Listening quality test with 15+ Tamil speakers | `░░░░░░░░░░` **0%** | Open |
+| **Stage 9** | License check, privacy doc, demo video & `v0.1.0` launch | `░░░░░░░░░░` **0%** | Open |
+
+### Team Contribution Scoreboard ("Who Built What So Far")
+| Contributor | Contribution Bar | Completed Work | Milestones / Tasks |
+| :--- | :--- | :--- | :--- |
+| **Santhosh** | `█████████████████░░░` | **7 tasks** (`6` solo + `1` shared) | Built Stages `0`, `1/1B`, `1C`, core engine, encryption, API, GPU tests, docs & GitHub push (`T0.1`) |
+| **Gokul** | `███░░░░░░░░░░░░░░░░░` | **1 task** (`1` shared) | Created & initialized the GitHub repository (`T0.1`) |
+| **Team Slots Open!** | `░░░░░░░░░░░░░░░░░░░░` | **66 tasks up for grabs** | Pick a task in [`VOXORA_Project_Tracker.xlsx`](docs/VOXORA_Project_Tracker.xlsx), push a branch & put your name on the board! |
+
+> **How to climb the board:** Pick any blank task in [`VOXORA_Project_Tracker.xlsx`](docs/VOXORA_Project_Tracker.xlsx), work on your branch (`ws<N>/<task-id>-short-name`), pass the checks, and update your row + this scoreboard in your Pull Request!
 
 ---
 
