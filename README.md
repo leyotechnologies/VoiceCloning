@@ -1,155 +1,109 @@
-# VOXORA — Consent-Enforced Local Voice Cloning Engine
+# VOXORA — Voice Cloning Project (Beginner-Friendly Guide)
 
-**VOXORA** is a local, consent-enforced zero-shot voice cloning engine and FastAPI HTTP service built on **OmniVoice (`v0.2.1`)**.  
-It provides AES-256-GCM encrypted voice profile storage, explicit speaker consent & revocation enforcement, GPU VRAM protection for `6 GB` consumer GPUs, and calibrated speaker-similarity evaluation.
+Welcome! **VOXORA** is an AI voice-cloning tool that runs on your own computer.  
+You give it a short, clear recording of someone's voice (with their permission), and it can speak new written sentences in that same voice.
 
-> **Current Verified Milestone:** `stage-1c-verified` (tested on Windows 11, Python `3.11.9`, `torch==2.8.0+cu128`, `NVIDIA GeForce RTX 4050 Laptop GPU` `5.997 GiB` VRAM).
-
----
-
-## Key Features
-
-- **Voice Cloning Engine (`OmniVoiceAdapter`):**
-  - Loads local `OmniVoice` (`models/OmniVoice`, `float16` on `cuda:0`) under `torch.inference_mode()` to avoid autograd graph bloat and Windows WDDM shared-memory spillover.
-  - Caches voice-clone prompts per `(profile_id, MODEL_VERSION)` in memory and invalidates immediately upon consent revocation or deletion.
-  - Releases temporary Whisper ASR pipelines (`_asr_pipe`) when auto-transcribing unlabeled reference audio so VRAM stays free between requests.
-  - Normalizes outputs strictly to **`24 kHz`, mono, 16-bit PCM WAV** (`AudioContract`).
-- **Encrypted Profile Manager v2 (`VoiceProfileManager` & `SecureStorage`):**
-  - Stores each profile in `storage/profiles/<profile_id>/`: `audio.enc`, `embedding.enc`, `meta.json`, and `consent.json`.
-  - Encrypts audio and speaker embeddings with **AES-256-GCM** using `VOXORA_MASTER_KEY` (32-byte base64), unique 12-byte nonces, and `profile_id` as AAD; validates SHA-256 integrity on decryption.
-  - Enforces strict profile IDs (`^[A-Za-z0-9_-]{16,64}$`), resolved-path containment, and symlink rejection.
-  - Validates reference WAVs: `5.0–60.0 s` duration, `>= 16,000 Hz` sample rate, clipping ratio `<= 1%`, mono/stereo convertible.
-  - Tracks explicit consent (`subject_type` ∈ `{"self", "third_party"}`, `statement_version`, `scope`, `granted`) and supports durable revocation (`status="revoked"`, `pending_deletion` retry, and HTTP `403` blocking on `/synthesize`).
-  - Records append-only JSONL audit entries (`storage/profiles/audit.jsonl`) without logging raw audio, transcripts, or keys.
-- **VRAM Guardrails (`ResourceMonitor`):**
-  - Cold-start minimum free VRAM policy (`VOXORA_MIN_FREE_VRAM_GB`, default `2.5 GB`) before loading model weights.
-  - Warm-inference minimum free VRAM policy (`VOXORA_MIN_FREE_VRAM_LOADED_GB`, default `0.75 GB`) once `OmniVoice` is already resident in GPU memory.
-- **Calibrated Speaker Verification (`evaluation/speaker_sim.py`):**
-  - Pretrained `microsoft/wavlm-base-plus-sv` (`WavLMForXVector`) scorer calibrated across 20 LibriSpeech `dev-clean` speakers × 3 utterances and cross-checked with SpeechBrain `spkrec-ecapa-voxceleb`.
+> **Current Status:** The core voice engine is working and verified (`stage-1c-verified`), and the code is live on GitHub.  
+> For the full Excel task sheet, open [`docs/VOXORA_Project_Tracker.xlsx`](docs/VOXORA_Project_Tracker.xlsx) (or [`docs/VOXORA_Project_Tracker.csv`](docs/VOXORA_Project_Tracker.csv)).
 
 ---
 
-## Repository Layout
+## What Has Been Built So Far (Done)
+1. **Working Voice Cloning Engine:** Takes a voice recording + new text and generates clear spoken audio (`24 kHz` WAV file).
+2. **Fast Generation Fix:** Fixed a bug that made the AI run ~5x slower; a ~11-second voice clip now generates in ~3–4 seconds on an RTX 4050 6 GB laptop GPU.
+3. **Locked (Encrypted) Voice Storage & Permission Rules:** Uploaded voices are locked with AES-256 encryption using a private secret key, require consent before use, and actually delete audio files if permission is revoked.
+4. **Web Service (API):** Ready-to-call web addresses (`/profiles` to save/delete a voice, `/synthesize` to speak text, `/health` to check status).
+5. **Automated Checks Passing:** All 78 offline safety tests and 4 live graphics-card AI tests pass.
 
-```text
-VOXORA/
-├── src/
-│   ├── api/
-│   │   ├── app.py                   # FastAPI application & /profiles, /synthesize, /health routes
-│   │   └── gateway.py               # Request validation, SynthesizeRequest, error taxonomy
-│   ├── engine/
-│   │   ├── audio/contract.py        # 24 kHz mono PCM-16 WAV normalization & checks
-│   │   ├── exceptions/errors.py     # VoiceEngineError hierarchy (ConsentError, ResourceExhaustedError, ...)
-│   │   ├── monitor/resource.py      # Cold/warm free-VRAM policy checks
-│   │   ├── profile/
-│   │   │   ├── manager.py           # Profile validation, WavLM-SV embeddings, consent, revocation, audit
-│   │   │   └── storage.py           # AES-256-GCM encrypted file store & path hardening
-│   │   └── provider/
-│   │       ├── base.py              # Abstract VoiceProvider interface
-│   │       └── omnivoice.py         # OmniVoice v0.2.1 adapter with inference_mode & prompt cache
-│   └── tests/                       # 78 non-GPU unit/HTTP tests + 4 @pytest.mark.gpu tests
-├── evaluation/
-│   └── speaker_sim.py               # WavLM-SV speaker similarity wrapper
-├── scripts/
-│   ├── gen_key.py                   # Generate 32-byte base64 VOXORA_MASTER_KEY
-│   ├── env_check.py                 # Environment & GPU capability report
-│   └── get_librispeech_sample.py    # Reference sample helper
-├── docs/
-│   ├── experiments/                 # Speed/VRAM benchmark & calibrated Exp 001/002 re-scores
-│   └── steps/                       # Historical STEP reports & CORRECTIONS.md audit log
-├── experiments/legacy/              # Archived Stage 1 exploratory scripts
-├── pyproject.toml                   # Pytest config (excludes `gpu` tests by default)
-├── requirements.txt                 # Core runtime dependencies
-└── requirements-dev.txt             # Dev/test dependencies (pytest)
-```
-
-> **Note on `.gitignore`:** `models/`, `data/`, `outputs/`, `storage/`, `*.wav`, `.venv/`, `keys/`, `*.key`, `*.pem`, and `.env` are excluded from Git.
+## What We Are Going To Do Next (Simple Overview)
+1. **Test Tamil & Tanglish Properly:** Check Tamil pronunciation automatically, clean up numbers/dates/Tanglish spelling, and run a listening test with 15+ Tamil speakers.
+2. **Make Playback Feel Instant (Streaming):** Start playing the first sentence right away instead of waiting for a long paragraph to finish.
+3. **Add Voice Controls & Safety Limits:** Add speaking speed/emotion controls, require API logins before sharing the server, and prevent two users from crashing the 6 GB GPU at once.
+4. **Build Easy User Screens:** Build a simple website where users can record/upload a voice, test speech, manage consent, and talk to a live voice assistant.
 
 ---
 
-## Quickstart
+## How to Access GitHub & Download the Project
 
-### 1. Create Environment & Install Dependencies
+Repository link: **https://github.com/leyotechnologies/VoiceCloning**
+
+> If this is a **Private** repository, ask the project owner (`Santhosh`) to add your GitHub username as a collaborator first, and accept the invite in your email/GitHub notifications.
+
+### Option A — Easiest Way (No Git Commands Needed)
+1. Open **https://github.com/leyotechnologies/VoiceCloning** in your browser.
+2. Click the green **`<> Code`** button -> click **Download ZIP**.
+3. Unzip the folder somewhere simple on your computer (for example `D:\VOXORA`).
+
+### Option B — Recommended for Team Work (Using Git)
+1. Install **Git** ([git-scm.com](https://git-scm.com)) and open PowerShell or Terminal.
+2. Run:
+   ```powershell
+   git clone https://github.com/leyotechnologies/VoiceCloning.git
+   cd VoiceCloning
+   ```
+
+---
+
+## How to Set Up & Run on Your Computer
+
+### Step 1: Install Python & Project Libraries
+Make sure **Python 3.11** is installed, then open a terminal inside the `VoiceCloning` folder and run:
+
 ```powershell
 python -m venv .venv
 .\.venv\Scripts\Activate.ps1
 pip install -r requirements.txt -r requirements-dev.txt
 ```
+*(In plain words: `.venv` creates a clean private workspace just for this project so its packages don't mess up other Python apps on your PC.)*
 
-### 2. Run Offline Unit & HTTP Tests (No GPU or Models Required)
-`pyproject.toml` configures `pytest` with `addopts = "-m 'not gpu'"`, so mocked engine, encryption, consent, validation, and FastAPI HTTP lifecycle tests run directly out-of-the-box:
+### Step 2: Run the Quick Safety Tests (Works Right Away!)
+Even without a heavy graphics card or downloading the AI model, you can verify everything works:
 ```powershell
 python -m pytest src/tests -v
 ```
-Expected result: **78 passed** (`4 deselected` GPU tests).
+You should see **`78 passed`** (`4 deselected` GPU tests).
 
-### 3. Setup for Real-Model GPU Inference & Server
-1. Place `OmniVoice` weights in `models/OmniVoice` and ensure `microsoft/wavlm-base-plus-sv` is cached/available from Hugging Face.
-2. Generate a master encryption key (do **not** commit it):
+### Step 3: Set Up Real Voice Generation (Needs NVIDIA GPU + Model Files)
+Large AI model weights and audio files are **not** stored on GitHub (they are gigabytes in size and private). To run live speech generation:
+
+1. **Download the AI Model:** Put the `OmniVoice` model folder inside `models/OmniVoice/`.
+2. **Create Your Own Private Lock Key:** Run this helper to generate a random password key used to lock saved voices:
    ```powershell
    python scripts/gen_key.py
    ```
-3. Set environment variables before starting the server or GPU tests:
+   Copy the printed value and set it in your terminal (never commit or share this key!):
    ```powershell
-   $env:VOXORA_MASTER_KEY = "<base64-key-from-gen_key.py>"
-   # Optional VRAM policy overrides:
-   $env:VOXORA_MIN_FREE_VRAM_GB = "2.5"
-   $env:VOXORA_MIN_FREE_VRAM_LOADED_GB = "0.75"
+   $env:VOXORA_MASTER_KEY = "paste-your-generated-key-here"
    ```
-4. *(Optional)* Place a clean `>= 5 s` mono/stereo reference WAV at `test_samples/librispeech/reference.wav` (used by the real-model GPU integration tests).
+3. **Add a Sample Voice File (for GPU tests):** Place a clean 5–20 second `.wav` voice recording at `test_samples/librispeech/reference.wav`.
+4. **Run the Live AI Tests (optional):**
+   ```powershell
+   python -m pytest -m gpu src/tests -v
+   ```
+   You should see **`4 passed`**.
 
-### 4. Run Real-Model GPU Integration Tests
-```powershell
-python -m pytest -m gpu src/tests -v
-```
-Expected result on CUDA GPU with `models/OmniVoice` and `test_samples/librispeech/reference.wav`: **4 passed** (`78 deselected`).
-
-To run everything via standard `unittest`:
-```powershell
-python -m unittest discover -s src/tests -v
-```
-
-### 5. Start the FastAPI Server
+### Step 4: Start the Voice Server
 ```powershell
 uvicorn api.app:app --app-dir src --host 127.0.0.1 --port 8000
 ```
+Once running, open **http://127.0.0.1:8000/docs** in your browser to see and test all API endpoints visually!
+
+> **Important Safety Notice:** Do **not** expose this server to the public internet yet—user login keys (`T3.1`) are still in the pending task list.
 
 ---
 
-## HTTP API Overview
+## What Each Folder Is For
 
-| Method & Path | Purpose | Notes |
+| Folder / File | What's Inside (Plain English) | On GitHub? |
 | :--- | :--- | :--- |
-| `GET /health` | Service health & VRAM status | Returns `HealthCheckResponse` JSON |
-| `POST /profiles` | Register voice profile (multipart) | Fields: `file` (WAV, `5–60 s`, `>= 16 kHz`), `name`, `subject_type` (`self`/`third_party`), `statement_version`, `scope`, optional `notes`, `profile_id`, `reference_text` |
-| `GET /profiles` | List stored profiles | Returns metadata summaries (including `status`: `active`/`revoked`) |
-| `GET /profiles/{profile_id}` | Get profile metadata | Returns `400` invalid ID, `404` missing |
-| `POST /profiles/{profile_id}/revoke` | Revoke consent & delete artifacts | Invalidates prompt cache, deletes `audio.enc` / `embedding.enc`, preserves revoked status & audit log |
-| `DELETE /profiles/{profile_id}` | Delete profile artifacts | Retries deletion if artifacts remain (`pending_deletion`) |
-| `POST /synthesize` | Clone speech (`audio/wav`) | Body: `{"text", "voice_profile_id", "params"}`. Rejects empty/over-500-char text, `speed`/`emotion` (`400`), revoked consent (`403`), or low VRAM (`429`). |
-
----
-
-## Verified Benchmarks & Caveats
-
-- **Speed & VRAM (`RTX 4050 5.997 GiB`, `float16`, `torch.inference_mode()`):**
-  - Warm generation RTF across `5–14.53 s` references and `num_step` ∈ `{8, 16, 24, 32}`: **`0.125–0.421`** gen (`0.137–0.425` including prompt), peak allocated VRAM **`2.056–2.274 GB`**. See [`docs/experiments/SPEED_BENCHMARK.md`](docs/experiments/SPEED_BENCHMARK.md).
-  - Non-streaming TTFA (`supports_streaming() == False`) on a ~`3.7 s` utterance: **`~2.32 s`** (warm cached prompt), **`~2.76 s`** (warm uncached prompt), **`~14.50 s`** (cold model load).
-- **Speaker Similarity Calibration (20 LibriSpeech speakers × 3 utterances):**
-  - `WavLM-SV`: EER **`5.13%`** @ `0.9033`, FAR=1% @ `0.9331`; Exp 001 (English, `n=1`) = `0.9847`, Exp 002 (Tamil cross-lingual, `n=1`) = `0.9364`. See [`docs/experiments/EXP_001_002_RESCORE_v2.md`](docs/experiments/EXP_001_002_RESCORE_v2.md).
-- **Known Limitations / Pending Work:**
-  - Multi-speaker English & Tamil intelligibility (CER/WER & listening evaluation) is not yet benchmarked beyond `n=1`.
-  - Concurrency queueing/locking around single-GPU synthesis on `uvicorn` has not been stress-tested yet.
-  - GitHub Actions CI workflow (`.github/workflows/`) and production key management / OS ACL hardening remain to be added.
-  - Next roadmap phases (emotion/style controls, UI, streaming/multi-worker scaling) are unstarted.
-
----
-
-## Environment Variables Reference
-
-| Variable | Default | Description |
-| :--- | :--- | :--- |
-| `VOXORA_MASTER_KEY` | *(required)* | 32-byte base64 key for AES-256-GCM encryption/decryption |
-| `VOXORA_MIN_FREE_VRAM_GB` | `2.5` | Minimum free GPU VRAM (GB) required before cold-loading OmniVoice |
-| `VOXORA_MIN_FREE_VRAM_LOADED_GB` | `0.75` | Minimum free GPU VRAM (GB) required when OmniVoice is already loaded |
-| `VOXORA_RUN_GPU_TESTS` | unset | Set to `1` to allow `TestGPURealModel` execution outside `pytest` |
+| `src/api/` | Web server & endpoints where requests arrive (`/profiles`, `/synthesize`, `/health`) | Yes |
+| `src/engine/` | The brain: AI model connector, voice storage encryption, GPU memory safety | Yes |
+| `src/tests/` | Automated tests that verify nothing is broken (`78` fast + `4` live GPU) | Yes |
+| `evaluation/` | Speaker-matching check (checks if cloned voice sounds like the real person) | Yes |
+| `scripts/` | Small helper tools (make a secret key, check computer GPU/Python setup) | Yes |
+| `docs/` | Project tracker spreadsheet, benchmark reports, and past step logs | Yes |
+| `experiments/` | Older test scripts saved for reference | Yes |
+| `test_samples/` | Sample text/metadata for testing (`.wav` audio files stay local) | Text only |
+| `models/` | Huge AI model brain files (too large for GitHub) | **No** (`.gitignore`) |
+| `storage/`, `data/`, `outputs/` | Saved user voices, downloaded datasets, and generated `.wav` audio | **No** (`.gitignore`) |
+| `.venv/`, keys, `.env` | Your personal Python folder and private secret keys | **No** (`.gitignore`) |
