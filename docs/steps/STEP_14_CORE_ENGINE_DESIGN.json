@@ -1,0 +1,120 @@
+{
+  "step": 14,
+  "title": "VOXORA Core Voice Engine - Technical Design and Implementation Readiness",
+  "project": "VOXORA",
+  "version": "1.2",
+  "timestamp": "2026-11-27T21:00:00Z",
+  "execution_mode": "design_only",
+  "environment": {
+    "target_hardware": "NVIDIA RTX 4050 Laptop GPU (6 GB VRAM)",
+    "python_environment": "D:\\Claude\\VOXORA\\.venv\\Scripts\\python.exe",
+    "primary_model": "OmniVoice v0.2.1"
+  },
+  "technical_matrix": {
+    "verified_design": [
+      "Provider Abstraction Base (VoiceProvider)",
+      "24 kHz Mono PCM_16 Audio Contract Pipeline",
+      "Canonical JSON Config Hashing",
+      "Consent Revocation Deletion Workflow"
+    ],
+    "planned_workflows": [
+      "ResourceMonitor device-wide VRAM policy with process-specific diagnostic metrics",
+      "Initial CPU Loading on Memory Threshold Exceeded",
+      "CUDA OOM Recovery via GPU Purge & CPU Re-instantiation",
+      "Unsupported Input Parameter Rejection (InvalidInputError)"
+    ],
+    "unverified_pending_runtime": [
+      "OmniVoice Native Sample Rate",
+      "OmniVoice Speaker Embedding Extraction and Reuse API",
+      "OmniVoice CPU Inference Compatibility",
+      "Provider-Supported Language List (English, Tamil pending)",
+      "Cross-Lingual Speaker Embedding Stability"
+    ]
+  },
+  "core_components": [
+    {
+      "component_name": "Voice Profile Manager",
+      "responsibilities": "Manages user voice profiles, consent verification, revocation, and reference audio hashes. Speaker embedding extraction and reuse are UNVERIFIED / PENDING runtime evidence. On revocation, permanently deletes reference audio and derived representations; retains SHA-256 reference audio hash in compliance audit log. Note: The SHA-256 hash value 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855' is explicitly a placeholder representing an empty byte sequence SHA-256(''), not an actual enrollment-audio hash."
+    },
+    {
+      "component_name": "Provider Interface Layer",
+      "responsibilities": "Abstract base class defining uniform methods for voice synthesis. Mandatory methods: synthesize, get_supported_languages, supports_streaming."
+    },
+    {
+      "component_name": "OmniVoice Adapter",
+      "responsibilities": "Provider implementation for OmniVoice v0.2.1. Implements VRAM monitoring and planned CPU fallback workflows. GPU purging (clearing adapter references and calling torch.cuda.empty_cache()) does not guarantee complete GPU memory release if outstanding references, active tensors, or external GPU processes exist. CPU fallback remains PLANNED / UNVERIFIED. Explicitly rejects unsupported input parameters (speed, emotion) whenever supplied with a non-null value (including falsy values like 0 or empty string) by raising InvalidInputError. Does NOT support streaming."
+    },
+    {
+      "component_name": "Text Preprocessing Pipeline",
+      "responsibilities": "Handles language identification, localization, and normalization. Validates against provider-supported languages (marked pending validation)."
+    },
+    {
+      "component_name": "Resource Monitor",
+      "responsibilities": "Centralized monitoring of GPU memory. Enforces 5.5 GB policy threshold for maximum permitted device-wide used VRAM, calculated as total physical VRAM minus free physical VRAM via torch.cuda.mem_get_info(). Process-specific metrics (memory_allocated, memory_reserved) are collected as diagnostics only, not independent placement thresholds."
+    },
+    {
+      "component_name": "API Gateway",
+      "responsibilities": "REST/WebSocket contracts for input validation, execution, and structured error reporting (InvalidInputError, ResourceExhaustedError, ConsentRevokedError, ModelLoadingError). Validates parameters against confirmed provider capabilities and raises InvalidInputError for unsupported parameters (speed, emotion) when non-null."
+    }
+  ],
+  "audio_contract": {
+    "sample_rate": 24000,
+    "channels": 1,
+    "sample_format": "PCM_16",
+    "encoding": "WAV",
+    "pipeline_stages": [
+      "1. Resample to 24000 Hz",
+      "2. Downmix to single-channel mono",
+      "3. Quantize float to signed 16-bit PCM"
+    ]
+  },
+  "reproducibility": {
+    "config_serialization": "Canonical JSON serialization using json.dumps(payload, sort_keys=True, separators=(',', ':')) of a composite payload dictionary containing model_version, input_text_sha256, generation_parameters, and applicable engine config fields prior to computing SHA-256.",
+    "hash_types": {
+      "config_hash": "SHA-256 of canonical JSON composite payload (model_version, input_text_sha256, generation_parameters, engine_config)",
+      "reference_audio_hash": "SHA-256 of raw enrollment audio (stored separately from config_hash)",
+      "output_audio_hash": "SHA-256 of generated WAV file (stored separately from config_hash)"
+    },
+    "comparison_methods": {
+      "intra_system_same_hardware": "SHA-256 bit-exact hash (requires identical hardware, driver, cuDNN, FP16 precision)",
+      "cross_hardware_gpu_cpu": "Perceptual & objective speech metrics (WER via Whisper, Cosine Similarity via ECAPA-TDNN, STOI)"
+    }
+  },
+  "input_contract": {
+    "text": "string (1-500 characters)",
+    "voice_profile_id": "string",
+    "language": "string (ISO 639-1 / BCP-47, pending runtime validation)",
+    "params": {
+      "speed": "float/int (unsupported for OmniVoice v0.2.1; rejected with InvalidInputError whenever supplied with any non-null value, including falsy values such as 0 or 0.0)",
+      "emotion": "string (unsupported for OmniVoice v0.2.1; rejected with InvalidInputError whenever supplied with any non-null value, including falsy values such as empty string)"
+    }
+  },
+  "output_contract": {
+    "audio": "base64 encoded byte string (WAV format, 24kHz mandatory)",
+    "sample_rate": "integer (24000)",
+    "duration_seconds": "float",
+    "selected_backend": "string",
+    "metadata": {
+      "text_processed": "string",
+      "voice_profile_id": "string",
+      "generation_time_ms": "integer"
+    },
+    "errors": "array of strings (e.g., InvalidInputError, ResourceExhaustedError, ConsentRevokedError, ModelLoadingError)"
+  },
+  "gpu_memory_management": {
+    "total_physical_vram_gb": 6.0,
+    "policy_threshold_gb": 5.5,
+    "vram_policy_definition": "5.5 GB is the maximum permitted device-wide used VRAM threshold. Device-wide used VRAM is defined as total physical VRAM minus free physical VRAM returned by torch.cuda.mem_get_info().",
+    "diagnostic_metrics_clarification": "torch.cuda.memory_allocated() and torch.cuda.memory_reserved() are process-specific diagnostic metrics used for profiling tensor allocation and PyTorch cache usage, not independent placement thresholds.",
+    "oom_recovery_workflow": "On CUDA OutOfMemory, clear adapter model/buffer references and call torch.cuda.empty_cache(). Note: This does not guarantee complete GPU memory release due to potential outstanding Python references, active in-flight tensors, or VRAM held by external GPU processes. If GPU memory is not sufficiently freed, CPU fallback is attempted.",
+    "precision": "float16 (cuda) / float32 (cpu)",
+    "cpu_fallback_status": "PLANNED WORKFLOW (unverified until runtime compatibility test)"
+  },
+  "compliance_and_integrity": {
+    "existing_experiments_preserved": true,
+    "no_code_modified": true,
+    "no_streaming_claimed": true,
+    "design_only_mode": true,
+    "consent_hash_placeholder_note": "The SHA-256 value 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855' is explicitly a placeholder representing an empty byte sequence SHA-256(''), not an actual enrollment-audio hash."
+  }
+}

@@ -1,0 +1,16 @@
+{
+  "interpreter_path": "D:\\Claude\\VOXORA\\.venv\\Scripts\\python.exe",
+  "python_version": "3.11.9",
+  "torch_version": "2.8.0+cu128",
+  "torch_cuda_version": "12.8",
+  "cuda_available": true,
+  "gpu_name": "NVIDIA GeForce RTX 4050 Laptop GPU",
+  "gpu_total_vram_gb": 5.99658203125,
+  "omnivoice_version": "0.2.1",
+  "fastapi_version": "0.165.0",
+  "uvicorn_version": "0.54.0",
+  "librosa_version": "0.11.0",
+  "whisper_version": "Not installed",
+  "free_disk_gb": 123.1997299194336,
+  "report_timestamp": "2026-12-02T09:03:28.146488"
+}

@@ -1,0 +1,20 @@
+# Exclude models, data, outputs, storage
+models/
+data/
+outputs/
+storage/
+*.wav
+
+# Environment
+.venv/
+
+# Keys
+keys/
+*.key
+*.pem
+.env
+
+# Logs and temporary files
+*.log
+__pycache__/
+*.pyc
