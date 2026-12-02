@@ -1,3 +1,7 @@
 [tool.pytest.ini_options]
 pythonpath = ["src"]
 testpaths = ["src/tests"]
+markers = [
+    "gpu: real-model GPU integration tests (skipped by default; run with -m gpu)",
+]
+addopts = "-m 'not gpu'"

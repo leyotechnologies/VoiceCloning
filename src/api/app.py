@@ -48,6 +48,7 @@ async def create_profile(
     scope: str = Form(...),
     notes: str = Form(""),
     profile_id: Optional[str] = Form(None),
+    reference_text: Optional[str] = Form(None),
 ):
     audio_bytes = await file.read()
     try:
@@ -59,11 +60,13 @@ async def create_profile(
             "granted": True,
             "notes": notes,
         }
+        extra_meta = {"reference_text": reference_text} if reference_text else None
         meta = voice_profile_manager.register_profile(
             audio_bytes_or_path=audio_bytes,
             name=name,
             consent=consent,
             profile_id=profile_id,
+            metadata=extra_meta,
         )
         return meta
     except (InvalidInputError, ConsentError) as exc:
