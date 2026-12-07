@@ -13,5 +13,5 @@ scipy>=1.11.0
 soundfile>=0.12.1
 pydub>=0.25.1
 pillow>=10.0.0
-jiwer>=3.0.0
+jiwer==3.1.0
 transformers>=4.45.0
