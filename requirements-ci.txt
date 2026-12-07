@@ -1,6 +1,7 @@
 # CPU-compatible runtime dependencies for CI & non-GPU environments
-torch>=2.6.0
-torchaudio>=2.6.0
+# Pin PyTorch/TorchAudio <2.9.0 so torchaudio.load() uses soundfile without torchcodec
+torch>=2.6.0,<2.9.0
+torchaudio>=2.6.0,<2.9.0
 fastapi>=0.115.0
 uvicorn>=0.30.0
 pydantic>=2.8.0
