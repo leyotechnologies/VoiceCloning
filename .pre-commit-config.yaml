@@ -1,0 +1,8 @@
+repos:
+  - repo: local
+    hooks:
+      - id: voxora-block-sensitive-files
+        name: Block .wav, keys, .env, models/, storage/, outputs/, data/
+        entry: python scripts/pre_commit_check.py
+        language: system
+        pass_filenames: true

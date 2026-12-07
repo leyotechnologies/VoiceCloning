@@ -29,7 +29,7 @@ REF_AUDIO_PATH = REPO_ROOT / "test_samples" / "librispeech" / "reference.wav"
 REF_TRANSCRIPT_PATH = REPO_ROOT / "test_samples" / "librispeech" / "transcript.txt"
 MODEL_DIR = REPO_ROOT / "models" / "OmniVoice"
 
-_RUN_IN_PYTEST = "pytest" in sys.modules or os.getenv("VOXORA_RUN_GPU_TESTS") == "1"
+_RUN_IN_PYTEST = bool(os.getenv("PYTEST_VERSION")) or os.getenv("VOXORA_RUN_GPU_TESTS") == "1"
 
 
 def _assert_valid_wav_contract(wav_bytes: bytes) -> float:

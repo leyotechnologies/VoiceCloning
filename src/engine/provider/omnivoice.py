@@ -1,19 +1,23 @@
 import hashlib
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, Iterator, List, Optional, Tuple
 
 import numpy as np
 import torch
 
 from engine.audio.contract import AudioContract
+from engine.emotion.controller import plan_expressive_controls
 from engine.exceptions.errors import (
     ConsentRevokedError,
     InvalidInputError,
     ModelLoadingError,
     ResourceExhaustedError,
 )
+from engine.language.normalizer import preprocess_for_synthesis
+from engine.language.registry import get_language_info
 from engine.monitor.resource import ResourceMonitor
 from engine.profile.manager import VoiceProfileManager
 from engine.provider.base import VoiceProvider
+from engine.provider.streaming import crossfade_wav_chunks, split_text_for_streaming
 
 
 class OmniVoiceAdapter(VoiceProvider):
@@ -38,6 +42,55 @@ class OmniVoiceAdapter(VoiceProvider):
         """Clear all cached voice-clone prompts."""
         self._prompt_cache.clear()
 
+    def preload(self, model_path: str = "models/OmniVoice") -> None:
+        """Preload OmniVoice onto CUDA upfront to eliminate first-request cold start (T4.3)."""
+        if self.model is not None:
+            return
+        if not self.resource_monitor.is_gpu_available(model_loaded=False):
+            raise ResourceExhaustedError(
+                f"GPU resources insufficient to preload model (< {self.resource_monitor.min_free_vram_gb} GB free)"
+            )
+        from omnivoice import OmniVoice
+
+        self.model = OmniVoice.from_pretrained(
+            model_path,
+            torch_dtype=torch.float16,
+            device_map="cuda:0",
+        )
+
+    @staticmethod
+    def _prepare_text_and_controls(
+        text: str, voice_profile: Dict[str, Any], params: Dict[str, Any]
+    ) -> Tuple[str, Dict[str, Any]]:
+        lang_code = params.get("language") or voice_profile.get("language") or "en"
+        lang_info = get_language_info(str(lang_code))
+        target_text = text
+        if params.get("normalize_text"):
+            target_text, _ = preprocess_for_synthesis(text, language=lang_info["code"], normalize=True)
+
+        extra: Dict[str, Any] = {}
+        ov_lang = lang_info.get("omnivoice_name")
+        if ov_lang:
+            extra["language"] = ov_lang
+        elif lang_info["code"] == "ta-en":
+            extra["language"] = "Tamil"
+
+        speed_ratio = params.get("speed_ratio")
+        emo_req = params.get("expressive_emotion")
+        if speed_ratio is not None or emo_req or params.get("auto_sentiment"):
+            if speed_ratio is not None and (float(speed_ratio) < 0.5 or float(speed_ratio) > 2.0):
+                raise InvalidInputError("speed_ratio must be between 0.5 and 2.0.")
+            plan = plan_expressive_controls(
+                target_text,
+                requested_emotion=emo_req,
+                requested_speed=float(speed_ratio) if speed_ratio is not None else None,
+                auto_sentiment=bool(params.get("auto_sentiment", False)),
+            )
+            extra["speed"] = plan.speed_factor
+            if plan.omnivoice_instruct:
+                extra["instruct"] = plan.omnivoice_instruct
+        return target_text, extra
+
     def synthesize(
         self,
         text: str,
@@ -50,10 +103,17 @@ class OmniVoiceAdapter(VoiceProvider):
         if not text or len(text) > 500:
             raise InvalidInputError("Input text must be non-empty and less than 500 characters")
 
-        # 2. Parameter validation - reject speed and emotion parameters
+        # 2. Parameter validation - reject raw speed and emotion parameters on strict route
         unsupported_params = [k for k in params if k in ["speed", "emotion"] and params[k] is not None]
         if unsupported_params:
             raise InvalidInputError(f"Unsupported parameters for OmniVoiceAdapter: {unsupported_params}")
+
+        target_text, extra = self._prepare_text_and_controls(text, voice_profile, params)
+        run_kwargs: Dict[str, Any] = {}
+        if profile_manager is not None:
+            run_kwargs["profile_manager"] = profile_manager
+        if params.get("language") or params.get("speed_ratio") is not None or params.get("expressive_emotion"):
+            run_kwargs.update(extra)
 
         # 3. Resource check and OOM recovery
         try:
@@ -68,9 +128,7 @@ class OmniVoiceAdapter(VoiceProvider):
                     f"GPU resources insufficient - free VRAM below {req_gb} GB policy threshold"
                 )
 
-            if profile_manager is not None:
-                return self._run_inference(text, voice_profile, profile_manager=profile_manager)
-            return self._run_inference(text, voice_profile)
+            return self._run_inference(target_text, voice_profile, **run_kwargs)
 
         except RuntimeError as e:
             if "CUDA out of memory" in str(e):
@@ -79,6 +137,52 @@ class OmniVoiceAdapter(VoiceProvider):
                     torch.cuda.empty_cache()
                 return self._run_cpu_fallback(text, voice_profile)
             raise e
+
+    def synthesize_stream(
+        self,
+        text: str,
+        voice_profile: Dict[str, Any],
+        params: Optional[Dict[str, Any]] = None,
+        profile_manager: Optional[VoiceProfileManager] = None,
+        max_chars: int = 2000,
+    ) -> Iterator[Tuple[int, int, bytes, str]]:
+        """Yield (chunk_idx, total_chunks, wav_bytes, clause_text) incrementally for streaming TTFA (T4.1)."""
+        p = params or {}
+        if not text or not text.strip():
+            raise InvalidInputError("Input text must be non-empty")
+        if len(text) > max_chars:
+            raise InvalidInputError(f"Input text exceeds maximum {max_chars} characters")
+
+        target_text, extra = self._prepare_text_and_controls(text, voice_profile, p)
+        clauses = split_text_for_streaming(target_text)
+        total = len(clauses)
+        for idx, clause in enumerate(clauses):
+            model_loaded = self.model is not None
+            if not self.resource_monitor.is_gpu_available(model_loaded=model_loaded):
+                raise ResourceExhaustedError("GPU resources insufficient during streaming synthesis.")
+            chunk_wav = self._run_inference(
+                clause,
+                voice_profile,
+                profile_manager=profile_manager,
+                language=extra.get("language"),
+                speed=extra.get("speed"),
+                instruct=extra.get("instruct"),
+            )
+            yield idx, total, chunk_wav, clause
+
+    def synthesize_long(
+        self,
+        text: str,
+        voice_profile: Dict[str, Any],
+        params: Optional[Dict[str, Any]] = None,
+        profile_manager: Optional[VoiceProfileManager] = None,
+        max_chars: int = 2000,
+    ) -> bytes:
+        """Synthesize up to 2,000 characters by chunking + crossfading safely inside 6 GB VRAM (T4.4)."""
+        chunks = [chunk_wav for _, _, chunk_wav, _ in self.synthesize_stream(
+            text, voice_profile, params=params, profile_manager=profile_manager, max_chars=max_chars
+        )]
+        return crossfade_wav_chunks(chunks, crossfade_ms=40.0)
 
     def _resolve_reference_audio(
         self,
@@ -101,6 +205,9 @@ class OmniVoiceAdapter(VoiceProvider):
         text: str,
         voice_profile: Dict[str, Any],
         profile_manager: Optional[VoiceProfileManager] = None,
+        language: Optional[str] = None,
+        speed: Optional[float] = None,
+        instruct: Optional[str] = None,
     ) -> bytes:
         """Run actual inference on OmniVoice model."""
         if not VoiceProfileManager.is_authorized(voice_profile):
@@ -116,7 +223,7 @@ class OmniVoiceAdapter(VoiceProvider):
         if prompt is None:
             ref_audio = self._resolve_reference_audio(voice_profile, profile_manager)
 
-        language = voice_profile.get("language", "English")
+        target_language = language or voice_profile.get("language", "English")
         model_path = voice_profile.get("model_path", "models/OmniVoice")
 
         if self.model is None:
@@ -146,15 +253,21 @@ class OmniVoiceAdapter(VoiceProvider):
                     if cache_key is not None:
                         self._prompt_cache[cache_key] = prompt
 
-                audio_arrays = self.model.generate(
-                    text=text,
-                    voice_clone_prompt=prompt,
-                    language=language,
-                    num_step=32,
-                    guidance_scale=2.0,
-                    denoise=True,
-                    postprocess_output=True,
-                )
+                gen_kwargs: Dict[str, Any] = {
+                    "text": text,
+                    "voice_clone_prompt": prompt,
+                    "language": target_language,
+                    "num_step": 32,
+                    "guidance_scale": 2.0,
+                    "denoise": True,
+                    "postprocess_output": True,
+                }
+                if speed is not None:
+                    gen_kwargs["speed"] = float(speed)
+                if instruct is not None:
+                    gen_kwargs["instruct"] = instruct
+
+                audio_arrays = self.model.generate(**gen_kwargs)
 
             if not audio_arrays or len(audio_arrays) == 0:
                 raise InvalidInputError("OmniVoice generation returned empty audio output.")

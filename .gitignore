@@ -18,3 +18,5 @@ keys/
 *.log
 __pycache__/
 *.pyc
+tmp/
+.claude/

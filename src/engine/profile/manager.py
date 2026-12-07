@@ -17,6 +17,7 @@ import numpy as np
 import soundfile as sf
 import torch
 
+from engine.audio.qc import check_enrollment_quality, compute_audio_qc
 from engine.exceptions.errors import (
     ConsentError,
     ConsentRevokedError,
@@ -188,10 +189,21 @@ class VoiceProfileManager:
                 f"Reference audio is clipped (clipping ratio {clipping_ratio:.2%} > {MAX_CLIPPING_RATIO:.0%})."
             )
 
+        qc = compute_audio_qc((mono, int(sample_rate)))
+        qc_ok, qc_reasons = check_enrollment_quality(
+            qc,
+            min_duration_s=MIN_DURATION_SECONDS,
+            max_duration_s=MAX_DURATION_SECONDS,
+            min_sample_rate=MIN_SAMPLE_RATE,
+            max_clipping_ratio=MAX_CLIPPING_RATIO,
+        )
+        if not qc_ok:
+            raise InvalidInputError(f"Enrollment audio quality check failed: {'; '.join(qc_reasons)}")
+
         buf = io.BytesIO()
         sf.write(buf, mono, sample_rate, format="WAV", subtype="PCM_16")
         canonical_wav_bytes = buf.getvalue()
-        return canonical_wav_bytes, mono, int(sample_rate), duration_s
+        return canonical_wav_bytes, mono, int(sample_rate), duration_s, qc.to_dict()
 
     def _compute_embedding(self, mono: np.ndarray, sample_rate: int) -> np.ndarray:
         if self._embedding_fn is not None:
@@ -216,6 +228,7 @@ class VoiceProfileManager:
         consent: Dict[str, Any],
         profile_id: Optional[str] = None,
         metadata: Optional[Dict[str, Any]] = None,
+        owner_id: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Validate, encrypt, and register a new voice profile with explicit consent."""
         if not isinstance(name, str) or not name.strip():
@@ -227,11 +240,17 @@ class VoiceProfileManager:
         if self.storage.profile_exists(pid):
             raise InvalidInputError(f"Profile already exists: {pid}")
 
+        max_cap = int(os.getenv("VOXORA_MAX_PROFILES_PER_USER", "0") or 0)
+        if max_cap > 0:
+            existing = self.search_profiles(owner_id=owner_id, active_only=True)
+            if len(existing) >= max_cap:
+                raise InvalidInputError(f"Profile limit reached ({max_cap} active profiles max).")
+
         # Fail fast if master encryption key is missing/invalid before creating artifacts
         self.storage.load_master_key()
 
         consent_record = self._validate_consent(consent)
-        canonical_wav, mono, sample_rate, duration_s = self._load_and_validate_audio(
+        canonical_wav, mono, sample_rate, duration_s, audio_qc = self._load_and_validate_audio(
             audio_bytes_or_path
         )
         audio_sha256 = hashlib.sha256(canonical_wav).hexdigest()
@@ -247,6 +266,8 @@ class VoiceProfileManager:
         meta_record: Dict[str, Any] = {
             "profile_id": pid,
             "name": name.strip(),
+            "owner_id": owner_id,
+            "is_primary_active": False,
             "status": self.STATUS_ACTIVE,
             "consent_status": self.CONSENT_STATUS_ACTIVE,
             "consent_id": consent_record["consent_id"],
@@ -256,6 +277,7 @@ class VoiceProfileManager:
             "embedding_dim": int(embedding_vec.shape[0]),
             "sample_rate": sample_rate,
             "duration_seconds": round(duration_s, 3),
+            "audio_qc": audio_qc,
             "created_at": consent_record["granted_at"],
             "revoked_at": None,
             "pending_deletion": False,
@@ -403,6 +425,111 @@ class VoiceProfileManager:
 
     def list_profiles(self) -> List[str]:
         return self.storage.list_profile_ids()
+
+    def search_profiles(
+        self,
+        query: Optional[str] = None,
+        owner_id: Optional[str] = None,
+        active_only: bool = False,
+    ) -> List[Dict[str, Any]]:
+        """Search profiles by substring name/id, owner_id, and active state."""
+        q_low = query.strip().lower() if query else None
+        results: List[Dict[str, Any]] = []
+        for pid in self.list_profiles():
+            meta = self.get_profile(pid)
+            if owner_id is not None and meta.get("owner_id") != owner_id:
+                continue
+            if active_only and meta.get("status") != self.STATUS_ACTIVE:
+                continue
+            if q_low and q_low not in meta.get("name", "").lower() and q_low not in pid.lower():
+                continue
+            results.append(meta)
+        return results
+
+    def rename_profile(self, profile_id: str, new_name: str) -> Dict[str, Any]:
+        if not isinstance(new_name, str) or not new_name.strip():
+            raise InvalidInputError("New profile name must be a non-empty string.")
+        meta = self.get_profile(profile_id)
+        meta["name"] = new_name.strip()
+        self.storage.write_json(profile_id, self.storage.META_FILE, meta)
+        self._append_audit("rename_profile", profile_id, "success")
+        return meta
+
+    def set_active_profile(self, profile_id: str, active: bool = True) -> Dict[str, Any]:
+        meta = self.get_profile(profile_id)
+        if active and not self.is_authorized(meta):
+            raise ConsentRevokedError(f"Cannot activate revoked profile {profile_id}.")
+        owner = meta.get("owner_id")
+        if active:
+            for other_id in self.list_profiles():
+                if other_id == profile_id:
+                    continue
+                other = self.get_profile(other_id)
+                if owner is not None and other.get("owner_id") != owner:
+                    continue
+                if other.get("is_primary_active"):
+                    other["is_primary_active"] = False
+                    self.storage.write_json(other_id, self.storage.META_FILE, other)
+        meta["is_primary_active"] = bool(active)
+        self.storage.write_json(profile_id, self.storage.META_FILE, meta)
+        self._append_audit("set_active_profile", profile_id, "success")
+        return meta
+
+    def export_profile(self, profile_id: str) -> Dict[str, Any]:
+        """Export non-sensitive metadata, consent record, and audit history for GDPR/DPDP portability."""
+        meta = self.get_profile(profile_id)
+        consent = self.get_consent(profile_id)
+        audit_path = self.storage_dir.resolve(strict=False) / "audit.jsonl"
+        events: List[Dict[str, Any]] = []
+        if audit_path.is_file():
+            for line in audit_path.read_text(encoding="utf-8").splitlines():
+                if not line.strip():
+                    continue
+                row = json.loads(line)
+                if row.get("profile_id") == profile_id:
+                    events.append(row)
+        payload = {
+            "exported_at": _utc_iso(),
+            "profile": meta,
+            "consent": consent,
+            "audit_events": events,
+        }
+        payload["export_sha256"] = hashlib.sha256(
+            json.dumps(payload, sort_keys=True, ensure_ascii=False).encode("utf-8")
+        ).hexdigest()
+        self._append_audit("export_profile", profile_id, "success")
+        return payload
+
+    def build_deletion_receipt(self, profile_id: str, deleted_artifacts: bool) -> Dict[str, Any]:
+        """Generate a verifiable deletion receipt after revocation/deletion."""
+        meta = self.get_profile(profile_id)
+        receipt = {
+            "receipt_id": str(uuid.uuid4()),
+            "profile_id": profile_id,
+            "status": meta.get("status"),
+            "revoked_at": meta.get("revoked_at"),
+            "issued_at": _utc_iso(),
+            "artifacts_removed": bool(deleted_artifacts),
+            "pending_deletion": bool(meta.get("pending_deletion")),
+        }
+        receipt["receipt_sha256"] = hashlib.sha256(
+            json.dumps(receipt, sort_keys=True).encode("utf-8")
+        ).hexdigest()
+        return receipt
+
+    def rotate_master_key(self, old_key_b64: str, new_key_b64: str) -> Dict[str, Any]:
+        """Rotate AES-256-GCM master key across all active profiles (T3.5)."""
+        rotated: List[str] = []
+        skipped_revoked: List[str] = []
+        for pid in self.list_profiles():
+            meta = self.get_profile(pid)
+            if meta.get("status") != self.STATUS_ACTIVE:
+                skipped_revoked.append(pid)
+                continue
+            if self.storage.reencrypt_profile_artifacts(pid, old_key_b64, new_key_b64):
+                rotated.append(pid)
+                self._append_audit("rotate_master_key", pid, "success")
+        return {"rotated": rotated, "skipped_revoked": skipped_revoked}
 
     def delete_profile(self, profile_id: str) -> bool:
         return self.revoke_consent(profile_id)

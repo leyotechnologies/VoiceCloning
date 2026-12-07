@@ -1,0 +1,54 @@
+{
+  "sensevoice_offline_check": {
+    "available": false,
+    "reason": "RuntimeError: model 'iic/SenseVoiceSmall' is not registered.\nRegistered model keys (51): BAT, BiCifParaformer, Branchformer, CAMPPlus, CTC, CTTransformer, CTTransformerStreaming, Conformer, ContextualParaformer, EBranchformer, EParaformer, ERes2NetV2, Emotion2vec, FsmnKWS, FsmnKWSConvert, FsmnKWSMT, FsmnKWSMTConvert, FsmnVADStreaming, FunASRNano, GLMASR, LCBNet, LLMASR, LLMASR2, LLMASR3, LLMASR4, LLMASRNAR, LLMASRNARPrompt, MOSS-Transcribe-Diarize, MonotonicAligner, OpenAIWhisperLIDModel, OpenAIWhisperModel, OpenMOSS-Team/MOSS-Transcribe-Diarize, Paraformer, ParaformerStreaming, Paraformer_v2_community, Qwen/Qwen3-ASR-0.6B, Qwen/Qwen3-ASR-1.7B, Qwen3ASR, SANM, SCAMA, SanmKWS, SanmKWSStreaming, SeacoParaformer, SenseVoiceSmall, SileroVad, Transducer, Transformer, UniASR, ZhipuAI/GLM-ASR-Nano-2512, iic/speech_eres2netv2_sv_zh-cn_16k-common, zai-org/GLM-ASR-Nano-2512\nSome modules may have failed to import during auto-registration. Set FUNASR_IMPORT_DEBUG=1 to print failures during import, or FUNASR_STRICT_IMPORT=1 to fail fast.\nRecorded import failures:\n  - funasr.bin.train: ImportError: cannot import name 'AutoModel' from partially initialized module 'funasr' (most likely due to a circular import) (D:\\Claude\\VOXORA\\.venv\\Lib\\site-packages\\funasr\\__init__.py)\n  - funasr.bin.train_ds: ImportError: cannot import name 'AutoModel' from partially initialized module 'funasr' (most likely due to a circular import) (D:\\Claude\\VOXORA\\.venv\\Lib\\site-packages\\funasr\\__init__.py)\n  - funasr.frontends.default: ModuleNotFoundError: No module named 'pytorch_wpe'\n  - funasr.frontends.fused: ModuleNotFoundError: No module named 'pytorch_wpe'\n  - funasr.frontends.s3prl: ModuleNotFoundError: No module named 'pytorch_wpe'\n  - funasr.frontends.utils.dnn_wpe: ModuleNotFoundError: No module named 'pytorch_wpe'\n  - funasr.frontends.utils.frontend: ModuleNotFoundError: No module named 'pytorch_wpe'\n  - funasr.models.fun_asr_nano.tools.whisper_mix_normalize: ModuleNotFoundError: No module named 'cn_tn'\n  - funasr.models.language_model.rnn.decoders: ModuleNotFoundError: No module named 'funasr.models.transformer.utils.scorers'\n  - funasr.models.language_model.seq_rnn_lm: ModuleNotFoundError: No module named 'funasr.train'\n  - funasr.models.language_model.transformer_lm: ModuleNotFoundError: No module named 'funasr.models.encoder'\n  - funasr.models.mfcca.e2e_asr_mfcca: ImportError: cannot import name 'ErrorCalculator' from 'funasr.metrics' (D:\\Claude\\VOXORA\\.venv\\Lib\\site-packages\\funasr\\metrics\\__init__.py)\n  - funasr.models.mfcca.mfcca_encoder: ModuleNotFoundError: No module named 'funasr.models.encoder'\n  - funasr.models.mossformer.e2e_ss: ModuleNotFoundError: No module named 'funasr.models.base_model'\n  - funasr.models.mossformer.mossformer: ModuleNotFoundError: No module named 'einops'\n  - funasr.models.mossformer.mossformer_encoder: ModuleNotFoundError: No module named 'einops'\n  - funasr.models.qwen_audio.model: ModuleNotFoundError: No module named 'whisper'\n  - funasr.models.sa_asr.beam_search_sa_asr: ImportError: cannot import name 'end_detect' from 'funasr.metrics' (D:\\Claude\\VOXORA\\.venv\\Lib\\site-packages\\funasr\\metrics\\__init__.py)\n  - funasr.models.sa_asr.e2e_sa_asr: ModuleNotFoundError: No module named 'funasr.layers'\n  - funasr.models.sense_voice.whisper_lib.triton_ops: RuntimeError: triton import failed; try `pip install --pre triton`\n  - funasr.models.sond.e2e_diar_sond: ModuleNotFoundError: No module named 'funasr.models.decoder'\n  - funasr.models.sond.encoder.conv_encoder: ModuleNotFoundError: No module named 'funasr.models.encoder'\n  - funasr.models.sond.encoder.fsmn_encoder: ModuleNotFoundError: No module named 'funasr.models.encoder'\n  - funasr.models.sond.encoder.resnet34_encoder: ModuleNotFoundError: No module named 'funasr.models.encoder'\n  - funasr.models.sond.encoder.self_attention_encoder: ImportError: cannot import name 'CTC' from 'funasr.models.ctc' (D:\\Claude\\VOXORA\\.venv\\Lib\\site-packages\\funasr\\models\\ctc\\__init__.py)\n  - funasr.models.sond.sv_decoder: ModuleNotFoundError: No module named 'funasr.models.decoder'\n  - funasr.models.whisper.model: ModuleNotFoundError: No module named 'whisper'\n  - funasr.models.whisper_lid.decoder: ModuleNotFoundError: No module named 'whisper'\n  - funasr.models.whisper_lid.encoder: ModuleNotFoundError: No module named 'whisper'\n  - funasr.models.whisper_lid.eres2net.simple_avg: ModuleNotFoundError: No module named 'funasr.models.encoder'\n  - funasr.models.xvector.e2e_sv: ModuleNotFoundError: No module named 'funasr.layers'\n  - funasr.utils.speaker_utils: ModuleNotFoundError: No module named 'funasr.utils.modelscope_file'"
+  },
+  "samples": [
+    {
+      "audio": "outputs/omnivoice/tamil_clone_001.wav",
+      "language": "tamil",
+      "reference": "வணக்கம்! இன்று நாம் செயற்கை நுண்ணறிவு மற்றும் தொழில்நுட்ப வளர்ச்சி பற்றி பேசப் போகிறோம். புதிய கண்டுபிடிப்புகள் நம் வாழ்க்கையை எப்படி மாற்றுகின்றன என்பதைப் பார்ப்போம்.",
+      "candidates": [
+        {
+          "model": "openai/whisper-large-v3",
+          "text": "வணக்கம்! இன்று நாம் செயர்க்கை நுன்னரிவு மற்றும் தொரில் நுட்ப வளர்ச்சி பற்றி பேசப் போகிறோம். புதிய கண்டுபிடிப்புகள் நம் வார்க்கையை எப்படி மாற்றுக் கெண்டுரனா என்பதை பார்ப்போம்.",
+          "load_s": 4.981,
+          "infer_s": 8.757,
+          "wer": 0.4211,
+          "cer": 0.122
+        },
+        {
+          "model": "openai/whisper-large-v3-turbo",
+          "text": "வணக்கம் இந்தரு நாம் செயர்க்கை நுன்னரிவு மற்றும் தரில் நுட்ப வலர்சிபாற்றிபேசபோகிரோம் புதியகந்துபிடிப்புகல் நம் வார்கையையைப்படி மாற்றுகின்றனையன்பதைபார்போம்",
+          "load_s": 3.204,
+          "infer_s": 1.59,
+          "wer": 0.7895,
+          "cer": 0.2317
+        }
+      ]
+    },
+    {
+      "audio": "outputs/omnivoice/first_english_clone.wav",
+      "language": "english",
+      "reference": "Technology is changing the way we communicate, learn, and explore the world. Every new discovery gives us another opportunity to create something meaningful.",
+      "candidates": [
+        {
+          "model": "openai/whisper-large-v3",
+          "text": "Technology is changing the way we communicate, learn, and explore the world. Every new discovery gives us another opportunity to create something meaningful.",
+          "load_s": 4.819,
+          "infer_s": 1.441,
+          "wer": 0.0,
+          "cer": 0.0
+        },
+        {
+          "model": "openai/whisper-large-v3-turbo",
+          "text": "Technology is changing the way we communicate, learn, and explore the world. Every new discovery gives us another opportunity to create something meaningful.",
+          "load_s": 2.344,
+          "infer_s": 0.484,
+          "wer": 0.0,
+          "cer": 0.0
+        }
+      ]
+    }
+  ]
+}

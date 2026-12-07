@@ -69,9 +69,8 @@ class SecureStorage:
         return resolved
 
     @staticmethod
-    def load_master_key() -> bytes:
-        """Load and validate the 32-byte base64 AES-256-GCM key from VOXORA_MASTER_KEY."""
-        raw_key = os.getenv(ENV_MASTER_KEY)
+    def parse_key_token(raw_key: Optional[str]) -> bytes:
+        """Validate and decode a 32-byte base64 AES-256-GCM key token."""
         if not raw_key or not raw_key.strip():
             raise ProfileEncryptionError(
                 f"{ENV_MASTER_KEY} environment variable is required and must not be empty."
@@ -93,19 +92,19 @@ class SecureStorage:
             )
         return key_bytes
 
-    def encrypt_blob(self, profile_id: str, plaintext: bytes) -> bytes:
-        """Encrypt bytes with AES-256-GCM, fresh 12-byte nonce, and profile_id AAD."""
-        self.validate_profile_id(profile_id)
-        key = self.load_master_key()
+    @staticmethod
+    def load_master_key() -> bytes:
+        """Load and validate the 32-byte base64 AES-256-GCM key from VOXORA_MASTER_KEY."""
+        return SecureStorage.parse_key_token(os.getenv(ENV_MASTER_KEY))
+
+    @staticmethod
+    def _encrypt_with_key(profile_id: str, plaintext: bytes, key: bytes) -> bytes:
         nonce = os.urandom(NONCE_SIZE_BYTES)
         aad = profile_id.encode("utf-8")
-        ciphertext = AESGCM(key).encrypt(nonce, plaintext, aad)
-        return nonce + ciphertext
+        return nonce + AESGCM(key).encrypt(nonce, plaintext, aad)
 
-    def decrypt_blob(self, profile_id: str, blob: bytes) -> bytes:
-        """Decrypt AES-256-GCM blob using profile_id AAD."""
-        self.validate_profile_id(profile_id)
-        key = self.load_master_key()
+    @staticmethod
+    def _decrypt_with_key(profile_id: str, blob: bytes, key: bytes) -> bytes:
         if not isinstance(blob, (bytes, bytearray)) or len(blob) < NONCE_SIZE_BYTES + 16:
             raise ProfileEncryptionError("Encrypted blob is missing or truncated.")
         nonce = bytes(blob[:NONCE_SIZE_BYTES])
@@ -117,6 +116,41 @@ class SecureStorage:
             raise ProfileEncryptionError(
                 f"Ciphertext authentication failed for profile {profile_id}."
             ) from exc
+
+    def encrypt_blob(self, profile_id: str, plaintext: bytes) -> bytes:
+        """Encrypt bytes with AES-256-GCM, fresh 12-byte nonce, and profile_id AAD."""
+        self.validate_profile_id(profile_id)
+        return self._encrypt_with_key(profile_id, plaintext, self.load_master_key())
+
+    def decrypt_blob(self, profile_id: str, blob: bytes) -> bytes:
+        """Decrypt AES-256-GCM blob using profile_id AAD."""
+        self.validate_profile_id(profile_id)
+        return self._decrypt_with_key(profile_id, blob, self.load_master_key())
+
+    def reencrypt_profile_artifacts(
+        self, profile_id: str, old_key_b64: str, new_key_b64: str
+    ) -> bool:
+        """Re-encrypt encrypted audio and embedding files from old_key to new_key."""
+        self.validate_profile_id(profile_id)
+        old_key = self.parse_key_token(old_key_b64)
+        new_key = self.parse_key_token(new_key_b64)
+        rotated = False
+        for fname in (self.AUDIO_FILE, self.EMBEDDING_FILE):
+            fpath = self._resolve_profile_file(profile_id, fname)
+            if fpath.is_file():
+                plain = self._decrypt_with_key(profile_id, fpath.read_bytes(), old_key)
+                enc = self._encrypt_with_key(profile_id, plain, new_key)
+                tmp = fpath.with_suffix(".tmp")
+                tmp.write_bytes(enc)
+                os.replace(tmp, fpath)
+                rotated = True
+        return rotated
+
+    @staticmethod
+    def harden_permissions(path: Path) -> None:
+        """Restrict directory/file permissions to owner where OS supports it."""
+        if os.name == "posix":
+            os.chmod(path, 0o700 if path.is_dir() else 0o600)
 
     def ensure_profile_dir(self, profile_id: str) -> Path:
         self._assert_not_symlink(self.raw_storage_dir)

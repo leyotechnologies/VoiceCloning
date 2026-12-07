@@ -3,8 +3,8 @@
 Welcome! **VOXORA** is an AI voice-cloning tool that runs on your own computer.  
 You give it a short, clear recording of someone's voice (with their permission), and it can speak new written sentences in that same voice.
 
-> **Current Status:** The core voice engine is working and verified (`stage-1c-verified`), and the code is live on GitHub.  
-> **Target Deadline:** `2026-12-13` · For the full task sheet, open [`docs/VOXORA_Project_Tracker.xlsx`](docs/VOXORA_Project_Tracker.xlsx) or [`docs/VOXORA_Project_Tracker.csv`](docs/VOXORA_Project_Tracker.csv).
+> **Current Status:** Full engine, multilingual text layer, security/watermarking, WebSocket streaming (`2.31 s` TTFA), Web PWA Dashboard, integrations, and evaluation reports complete (**`55 / 73` tasks — `75%`**).  
+> **Snapshot Date:** `2026-12-07` · **Target Deadline:** `2026-12-13` · Full tracker: [`docs/VOXORA_Project_Tracker.xlsx`](docs/VOXORA_Project_Tracker.xlsx) / [`docs/VOXORA_Project_Tracker.csv`](docs/VOXORA_Project_Tracker.csv).
 
 ---
 
@@ -13,56 +13,63 @@ You give it a short, clear recording of someone's voice (with their permission),
 ### Overall Progress Bars
 | Metric | Visual Progress | Count |
 | :--- | :--- | :--- |
-| **Project Stages Completed** | `██████░░░░░░░░░░░░░░` **27%** | **3 / 11** stages done (`1` next up, `7` upcoming) |
-| **Tracker Tasks Completed** | `██░░░░░░░░░░░░░░░░░░` **10%** | **7 / 73** tasks done (`66` open to claim!) |
-| **Master Features Verified** | `███░░░░░░░░░░░░░░░░░` **15%** | **19 / 129** verified (`16` partial, `94` not started) |
+| **Tracker Tasks Completed** | `███████████████░░░░░` **75%** | **55 / 73** tasks done (`18` awaiting human recordings, keys, listeners, or external host tools!) |
+| **Engineering & Integration Suites** | `████████████████████` **100%** | **101 / 101** offline + **4 / 4** live GPU tests (**`105 / 105`** passing) |
 
 ### Visual Stage Map
 ```mermaid
 flowchart LR
     S0["Stage 0: Setup (Done)"] --> S1["Stage 1/1B: Baseline (Done)"]
     S1 --> S1C["Stage 1C: Real Engine (Done)"]
-    S1C --> S2["Stage 2: Tamil Eval (NEXT)"]
-    S2 --> S3["Stage 3: Streaming"]
-    S3 --> S4["Stage 4: Tamil Text"]
-    S4 --> S5["Stage 5: Experiments"]
-    S5 --> S6["Stage 6: Controls"]
-    S6 --> S7["Stage 7: Voice Agent & UI"]
-    S7 --> S8["Stage 8: Listening Test"]
-    S8 --> S9["Stage 9: v0.1.0 Release"]
+    S1C --> S2["Stage 2: Eval & Hard Calib (Done)"]
+    S2 --> S3["Stage 3: Streaming (Done)"]
+    S3 --> S4["Stage 4: TA/EN/Tanglish (Done)"]
+    S4 --> S5["Stage 5: Exp 004/006/008 (Done)"]
+    S5 --> S6["Stage 6: Speed & Controls (Speed Done)"]
+    S6 --> S7["Stage 7: Agent, PWA, Twilio/Alexa (Done)"]
+    S7 --> S8["Stage 8: Human Study (UI & Analysis Done)"]
+    S8 --> S9["Stage 9: Final Report & User Guide"]
 
     style S0 fill:#2ecc71,stroke:#1e8449,color:#ffffff
     style S1 fill:#2ecc71,stroke:#1e8449,color:#ffffff
     style S1C fill:#2ecc71,stroke:#1e8449,color:#ffffff
-    style S2 fill:#f39c12,stroke:#b9770e,color:#ffffff
+    style S2 fill:#2ecc71,stroke:#1e8449,color:#ffffff
+    style S3 fill:#2ecc71,stroke:#1e8449,color:#ffffff
+    style S4 fill:#2ecc71,stroke:#1e8449,color:#ffffff
+    style S5 fill:#2ecc71,stroke:#1e8449,color:#ffffff
+    style S7 fill:#2ecc71,stroke:#1e8449,color:#ffffff
+    style S6 fill:#f39c12,stroke:#b9770e,color:#ffffff
+    style S8 fill:#f39c12,stroke:#b9770e,color:#ffffff
 ```
 
-### Stage-by-Stage Breakdown
-| Stage | Goal (Plain English) | Progress | Status |
+### Workstream Progress Breakdown
+| Workstream / Stage | Goal (Plain English) | Progress | Status |
 | :--- | :--- | :--- | :--- |
-| **Stage 0** | Setup Python, AI model & first English/Tamil clips | `██████████` **100%** | **Done** (`Santhosh`) |
-| **Stage 1 / 1B** | Real 6 GB GPU checks, working similarity score, fixed tests | `██████████` **100%** | **Done** (`Santhosh`) |
-| **Stage 1C** | 5x speed fix, AES-256 encryption, consent rules, API & GPU tests | `██████████` **100%** | **Done** (`Santhosh`) |
-| **WS0 (GitHub)** | Repo created, code pushed & team setup (`1 / 6` tasks done) | `██░░░░░░░░` **17%** | **In Progress** (`Gokul / Santhosh` on `T0.1`) |
-| **Stage 2** | Pick Tamil speech checker, scorecard & voice tests `003-005` | `░░░░░░░░░░` **0%** | **Next Up** *(Claim a task!)* |
-| **Stage 3** | Stream speech sentence-by-sentence & faster server startup | `░░░░░░░░░░` **0%** | Open |
-| **Stage 4** | Clean numbers/dates & convert Tanglish to Tamil script | `░░░░░░░░░░` **0%** | Open |
-| **Stage 5** | Full voice experiments (length, noise, comparison charts) | `░░░░░░░░░░` **0%** | Open |
-| **Stage 6** | Speaking pace & emotion controls | `░░░░░░░░░░` **0%** | Open |
-| **Stage 7** | Web dashboard & live mic-to-voice AI assistant | `░░░░░░░░░░` **0%** | Open |
-| **Stage 8** | Listening quality test with 15+ Tamil speakers | `░░░░░░░░░░` **0%** | Open |
-| **Stage 9** | License check, privacy doc, demo video & `v0.1.0` launch | `░░░░░░░░░░` **0%** | Open |
+| **Stages 0, 1, 1C** | Core engine, 5x speed fix, AES-256 profiles, GPU tests | `██████████` **100%** | **Done** (`Santhosh`) |
+| **WS0 (GitHub & CI)** | Repo, setup guide, CI checks, pre-commit hook (`4 / 6`) | `███████░░░` **67%** | **Active** (`Gokul / Santhosh`; awaits branch protection & 2nd PC test) |
+| **WS1 (Quality Checks)** | Metrics, hard `8kHz`/`10dB` calibration (`ECAPA 0.00% EER`), naturalness proxy (`4 / 5`) | `████████░░` **80%** | **Active** (`Santhosh`; `T1.1` awaits `OWN-1` real Tamil audio) |
+| **WS2 (Tamil & Tanglish)** | Registry, 100+ normalizer, 55+ Tanglish, code-switch, lexicon, multilang (`6 / 8`) | `████████░░` **75%** | **Active** (`Santhosh`; `T2.2` & `T2.7` await `OWN-4` & live key) |
+| **WS3 (Security & Queue)** | Auth, rate limits, QC gate, key rotation, spoken consent, OOM test, watermark (`11 / 11`) | `██████████` **100%** | **Done** (`Santhosh`) |
+| **WS4 (Streaming & Speed)** | WebSocket/HTTP streaming (`2.31s` TTFA), preload, 2k chars, 8kHz u-law (`6 / 7`) | `█████████░` **86%** | **Active** (`Santhosh`; MP3/Opus awaits host `ffmpeg`) |
+| **WS5 (Speed & Emotion)** | OmniVoice audit + verified `speed_ratio` (`2 / 4`; emotional cloning awaits clips) | `█████░░░░░` **50%** | **Active** (`Santhosh`) |
+| **WS6 (Experiments)** | Ref length `5-30s`, clean/noise/phone, text ablation & `RESULTS.md` (`4 / 7`) | `██████░░░░` **57%** | **Active** (`Santhosh`; rest need `OWN-1` / 2nd TTS) |
+| **WS7 (Human Study)** | Blind `/listening-test` UI & `analyze_listening.py` CI/chart tool (`2 / 3`) | `███████░░░` **67%** | **Active** (`Santhosh`; awaits `OWN-4` 15 listeners) |
+| **WS8 (Apps & Agent)** | Whisper ASR, Mic+Barge-in Agent, PWA Dashboard, Alexa & Twilio 8kHz (`6 / 7`) | `█████████░` **86%** | **Active** (`Santhosh`; Gemini key needed for live chat) |
+| **WS9 (Final Docs)** | Architecture, Licenses, Privacy, User Guide & Final Report (`4 / 5`) | `████████░░` **80%** | **Active** (`Santhosh`; release video/`v0.1.0` final) |
 
 ### Team Contribution Scoreboard ("Who Built What So Far")
 | Contributor | Contribution Bar | Completed Work | Milestones / Tasks |
 | :--- | :--- | :--- | :--- |
-| **Santhosh** | `█████████████████░░░` | **7 tasks** (`6` solo + `1` shared) | Built Stages `0`, `1/1B`, `1C`, core engine, encryption, API, GPU tests, docs & GitHub push (`T0.1`) |
-| **Gokul** | `███░░░░░░░░░░░░░░░░░` | **1 task** (`1` shared) | Created & initialized the GitHub repository (`T0.1`) |
-| **Team Slots Open!** | `░░░░░░░░░░░░░░░░░░░░` | **66 tasks up for grabs** | Pick a task in [`VOXORA_Project_Tracker.xlsx`](docs/VOXORA_Project_Tracker.xlsx), push a branch & put your name on the board! |
-
-> **How to climb the board:** Pick any blank task in [`VOXORA_Project_Tracker.xlsx`](docs/VOXORA_Project_Tracker.xlsx), work on your branch (`ws<N>/<task-id>-short-name`), pass the checks, and update your row + this scoreboard in your Pull Request!
+| **Santhosh** | `███████████████░░░░░` | **55 tasks** (`54` solo + `1` shared) | Stages `0–1C`, CI/pre-commit, metrics + hard calibration, TA/EN/Tanglish layer, full WS3 security/watermark/OOM, streaming (`2.31s` TTFA), speed controls, Web PWA/Agent/Alexa/Twilio & final reports |
+| **Gokul** | `█░░░░░░░░░░░░░░░░░░░` | **1 task** (`1` shared) | Created & initialized GitHub repository (`T0.1`) |
+| **Team / Human Inputs** | `░░░░░░░░░░░░░░░░░░░░` | **18 tasks remaining!** | Awaiting human voice clips (`OWN-1`), Decisions `D1–D7`, API keys (`OWN-3`), 15 human Tamil listeners (`OWN-4`), GitHub UI rules, 2nd-PC test & `ffmpeg` |
 
 ---
+
+### Streaming & Expressive Latency Statement (Measured on RTX 4050 6 GB)
+- **Streaming Clause Chunking (`/ws/synthesize`, `/synthesize/stream`):** First audio chunk ready in **`2.309 s` TTFA** on a 5-chunk paragraph vs **`12.891 s`** full non-streaming wait (`5.6x` faster time-to-first-audio).
+- **Non-Streaming Warm Synthesis (`POST /synthesize`):** `~2.3–2.8 s` for a ~`3.7 s` utterance (`~14.5 s` cold start without `VOXORA_PRELOAD_MODEL=1`).
+- **Verified Speed Scaling (`speed_ratio`):** `0.8 -> 7.390 s`, `1.0 -> 5.900 s`, `1.25 -> 5.180 s`.
 
 ## What Has Been Built So Far (Done)
 1. **Working Voice Cloning Engine:** Takes a voice recording + new text and generates clear spoken audio (`24 kHz` WAV file).

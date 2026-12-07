@@ -1,0 +1,48 @@
+{
+  "ecapa": {
+    "clean_vs_phone_8khz": {
+      "same_mean": 0.6421,
+      "same_min": 0.5364,
+      "diff_mean": 0.0997,
+      "diff_max": 0.3568,
+      "eer": 0.0,
+      "eer_threshold": 0.5364,
+      "far_1pct_threshold": 0.3262,
+      "far_1pct_frr": 0.0
+    },
+    "clean_vs_noise_10db": {
+      "same_mean": 0.6564,
+      "same_min": 0.4426,
+      "diff_mean": 0.085,
+      "diff_max": 0.3695,
+      "eer": 0.0,
+      "eer_threshold": 0.4426,
+      "far_1pct_threshold": 0.3195,
+      "far_1pct_frr": 0.0
+    },
+    "kokoro_tts_impostors_max": 0.3316
+  },
+  "wavlm": {
+    "clean_vs_phone_8khz": {
+      "same_mean": 0.9641,
+      "same_min": 0.846,
+      "diff_mean": 0.6586,
+      "diff_max": 0.9537,
+      "eer": 0.034,
+      "eer_threshold": 0.9233,
+      "far_1pct_threshold": 0.9403,
+      "far_1pct_frr": 0.1
+    },
+    "clean_vs_noise_10db": {
+      "same_mean": 0.9282,
+      "same_min": 0.8412,
+      "diff_mean": 0.6497,
+      "diff_max": 0.9503,
+      "eer": 0.0667,
+      "eer_threshold": 0.8927,
+      "far_1pct_threshold": 0.9346,
+      "far_1pct_frr": 0.4667
+    },
+    "kokoro_tts_impostors_max": 0.9123
+  }
+}
