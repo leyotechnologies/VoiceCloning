@@ -2,9 +2,15 @@
 
 import io
 import math
-import struct
+from pathlib import Path
+import sys
 import unittest
 import wave
+
+_ROOT = Path(__file__).resolve().parents[2]
+for _p in (str(_ROOT), str(_ROOT / "src")):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
 
 import numpy as np
 

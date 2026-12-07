@@ -2,8 +2,14 @@
 
 import json
 from pathlib import Path
+import sys
 import unittest
 from unittest.mock import MagicMock, patch
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+for _p in (str(REPO_ROOT), str(REPO_ROOT / "src")):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
 
 from engine.exceptions.errors import InvalidInputError
 from engine.language import (
@@ -19,8 +25,6 @@ from engine.language import (
     transliterate_tanglish_to_tamil,
 )
 from engine.language.normalizer import int_to_english, int_to_tamil
-
-REPO_ROOT = Path(__file__).resolve().parents[2]
 
 
 class TestLanguageLayer(unittest.TestCase):
