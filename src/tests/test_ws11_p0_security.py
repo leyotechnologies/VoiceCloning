@@ -12,6 +12,7 @@ import logging
 import os
 from pathlib import Path
 import shutil
+import subprocess
 import sys
 import tempfile
 import threading
@@ -38,13 +39,21 @@ from api import app as app_module
 from api.integrations import (
     _ALEXA_CERT_CACHE,
     _ALEXA_CERT_CACHE_MAX_ENTRIES,
+    MalformedProxyHeaderError,
     clear_alexa_cert_cache,
     compute_twilio_signature,
     fetch_alexa_signing_cert_pem,
     reconstruct_external_url,
+    validate_alexa_cert_chain_url,
     verify_alexa_request,
 )
-from api.security import gpu_coordinator, rate_limiter, validate_production_config, ws_ticket_store
+from api.security import (
+    SingleWorkerFileLock,
+    gpu_coordinator,
+    rate_limiter,
+    validate_production_config,
+    ws_ticket_store,
+)
 from api.ui import DASHBOARD_HTML
 from engine.exceptions.errors import ConsentRevokedError, ResourceExhaustedError
 from engine.profile.manager import VoiceProfileManager
@@ -1488,6 +1497,308 @@ class TestWS11P0Security(unittest.TestCase):
                 rc = voxora_cli.main(["serve", "--workers", "2"])
                 self.assertEqual(rc, 1)
                 mock_run.assert_not_called()
+
+    # ------------------------------------------------------------------
+    # WS11.3 Final Security Remediations
+    # ------------------------------------------------------------------
+
+    def test_ws11_3_single_worker_os_lock_multiprocess_and_platform(self) -> None:
+        # 1. Real two-process OS-level lock enforcement on VOXORA_STORAGE_DIR (independent of worker env vars)
+        lock_dir = Path(self.temp_dir) / "os_lock_storage"
+        ready_flag = Path(self.temp_dir) / "worker1.ready"
+        stop_flag = Path(self.temp_dir) / "worker1.stop"
+
+        worker_script = """
+import asyncio, os, pathlib, sys, time
+from api import app as app_module
+
+async def _run():
+    cm = app_module.app.router.lifespan_context(app_module.app)
+    await cm.__aenter__()
+    ready_file = pathlib.Path(os.environ["TEST_READY_FILE"])
+    stop_file = pathlib.Path(os.environ["TEST_STOP_FILE"])
+    ready_file.write_text("ready", encoding="utf-8")
+    while not stop_file.exists():
+        await asyncio.sleep(0.05)
+    await cm.__aexit__(None, None, None)
+
+asyncio.run(_run())
+"""
+        env = os.environ.copy()
+        env.update(
+            {
+                "VOXORA_ENV": "production",
+                "VOXORA_MASTER_KEY": self.master_key,
+                "VOXORA_API_KEYS": "alice:k_alice",
+                "VOXORA_STORAGE_DIR": str(lock_dir),
+                "PYTHONPATH": f"{_ROOT}{os.pathsep}{_ROOT / 'src'}",
+                "TEST_READY_FILE": str(ready_flag),
+                "TEST_STOP_FILE": str(stop_flag),
+            }
+        )
+        for k in ("VOXORA_WORKERS", "WEB_CONCURRENCY", "UVICORN_WORKERS"):
+            env.pop(k, None)
+
+        p1 = subprocess.Popen(
+            [sys.executable, "-c", worker_script],
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        try:
+            for _ in range(300):
+                if ready_flag.exists():
+                    break
+                if p1.poll() is not None:
+                    out1, err1 = p1.communicate(timeout=2)
+                    self.fail(f"Worker 1 exited early ({p1.returncode}): {out1} {err1}")
+                time.sleep(0.05)
+            if not ready_flag.exists():
+                p1.terminate()
+                out1, err1 = p1.communicate(timeout=5)
+                self.fail(f"Worker 1 did not signal readiness in time. out={out1!r} err={err1!r}")
+            self.assertTrue((lock_dir / SingleWorkerFileLock.LOCK_FILENAME).exists())
+
+            # Second independent process starts production lifespan -> must fail closed!
+            ready2 = Path(self.temp_dir) / "worker2.ready"
+            env2 = dict(env, TEST_READY_FILE=str(ready2), TEST_STOP_FILE=str(stop_flag))
+            r2 = subprocess.run(
+                [sys.executable, "-c", worker_script],
+                env=env2,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            self.assertNotEqual(r2.returncode, 0, "Second production process unexpectedly started!")
+            self.assertFalse(ready2.exists())
+            self.assertIn("single-worker storage lock", r2.stderr)
+
+            # Shut down worker 1 cleanly, then verify a subsequent process can start
+            stop_flag.write_text("stop", encoding="utf-8")
+            out1, err1 = p1.communicate(timeout=10)
+            self.assertEqual(p1.returncode, 0, f"Worker 1 clean shutdown failed: {out1} {err1}")
+        finally:
+            if p1.poll() is None:
+                p1.kill()
+                p1.wait(timeout=5)
+
+        ready3 = Path(self.temp_dir) / "worker3.ready"
+        stop3 = Path(self.temp_dir) / "worker3.stop"
+        stop3.write_text("stop", encoding="utf-8")
+        env3 = dict(env, TEST_READY_FILE=str(ready3), TEST_STOP_FILE=str(stop3))
+        r3 = subprocess.run(
+            [sys.executable, "-c", worker_script],
+            env=env3,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        self.assertEqual(r3.returncode, 0, f"Subsequent worker failed after shutdown: {r3.stderr}")
+        self.assertTrue(ready3.exists())
+
+        # 2. Stale lock file left behind on disk does not block new worker; lock failure never silently falls back
+        stale_dir = Path(self.temp_dir) / "stale_lock_dir"
+        stale_dir.mkdir(parents=True, exist_ok=True)
+        stale_file = stale_dir / SingleWorkerFileLock.LOCK_FILENAME
+        stale_file.write_text(" pid=999999\n", encoding="utf-8")
+        lock_ok = SingleWorkerFileLock(stale_dir)
+        lock_ok.acquire()
+        try:
+            self.assertTrue(lock_ok.is_locked)
+            # Same-process second acquire raises & does NOT delete owned lock file
+            lock_contend = SingleWorkerFileLock(stale_dir)
+            with self.assertRaises(RuntimeError):
+                lock_contend.acquire()
+            self.assertTrue(stale_file.exists())
+        finally:
+            lock_ok.release()
+        self.assertTrue(stale_file.exists())
+
+        # Symlink / lock OS error fails closed without silent fallback
+        with patch("api.security._acquire_os_lock", side_effect=OSError("mock lock failure")):
+            lock_err = SingleWorkerFileLock(stale_dir)
+            with self.assertRaises(RuntimeError):
+                lock_err.acquire()
+            self.assertFalse(lock_err.is_locked)
+
+        # 3. POSIX / Linux fcntl.flock branch verification cleanly exercised
+        import types
+        from api import security as sec_mod
+
+        flock_calls: list[tuple[int, int]] = []
+
+        def _fake_flock(fd: int, op: int) -> None:
+            flock_calls.append((fd, op))
+
+        fake_fcntl = types.SimpleNamespace(LOCK_EX=2, LOCK_NB=4, LOCK_UN=8, flock=_fake_flock)
+        with patch.object(sec_mod.os, "name", "posix"):
+            with patch.dict(sys.modules, {"fcntl": fake_fcntl}):
+                sec_mod._acquire_os_lock(42)
+                sec_mod._release_os_lock(42)
+                self.assertEqual(flock_calls, [(42, 6), (42, 8)])
+
+                def _fail_flock(fd: int, op: int) -> None:
+                    raise BlockingIOError("Resource temporarily unavailable")
+
+                fake_fcntl.flock = _fail_flock
+                with self.assertRaises(BlockingIOError):
+                    sec_mod._acquire_os_lock(42)
+
+        # 4. Single-worker development behavior preserved when VOXORA_ENV != production
+        with patch.dict(os.environ, {"VOXORA_ENV": "development"}):
+            with TestClient(app_module.app) as c1:
+                with TestClient(app_module.app) as c2:
+                    self.assertEqual(c1.get("/health").status_code, 200)
+                    self.assertEqual(c2.get("/health").status_code, 200)
+
+    def test_ws11_3_alexa_encoded_traversal_and_malformed_url(self) -> None:
+        malicious_urls = (
+            "https://s3.amazonaws.com/echo.api/%2e%2e/secret.pem",
+            "https://s3.amazonaws.com/echo.api/%2E%2E/secret.pem",
+            "https://s3.amazonaws.com/echo.api/%252e%252e/secret.pem",
+            "https://s3.amazonaws.com/echo.api/%2e/cert.pem",
+            "https://s3.amazonaws.com/echo.api/sub%2f..%2fcert.pem",
+            "https://s3.amazonaws.com/echo.api/%5ccert.pem",
+            "https://s3.amazonaws.com/echo.api/%ZZbad.pem",
+            "https://s3.amazonaws.com/echo.api/cert%00.pem",
+        )
+        for bad in malicious_urls:
+            ok, reason = validate_alexa_cert_chain_url(bad)
+            self.assertFalse(ok, f"Expected URL rejection for {bad}, got ok=True ({reason})")
+
+        ok_valid, _ = validate_alexa_cert_chain_url("https://s3.amazonaws.com/echo.api/sub/echo-api-cert-1.pem")
+        self.assertTrue(ok_valid)
+
+    def test_ws11_3_twilio_proxy_host_and_duplicate_params(self) -> None:
+        token = "twilio_dup_proxy_secret"
+        with patch.dict(
+            os.environ,
+            {"VOXORA_TWILIO_AUTH_TOKEN": token, "VOXORA_TRUSTED_PROXIES": "10.0.0.0/8", "VOXORA_PUBLIC_BASE_URL": ""},
+        ):
+            fake_req = MagicMock()
+            fake_req.url = MagicMock(scheme="http", netloc="internal:8000", path="/voice/twilio/twiml", query="a=1")
+            fake_req.url.__str__ = lambda s_: "http://internal:8000/voice/twilio/twiml?a=1"
+            fake_req.client = MagicMock(host="10.2.3.4")
+
+            for bad_host in (
+                "evil.com?x=1",
+                "evil.com#frag",
+                "evil.com/path",
+                "user@evil.com",
+                "evil.com bad",
+                "evil.com:99999",
+                "",
+            ):
+                fake_req.headers = {"x-forwarded-proto": "https", "x-forwarded-host": bad_host}
+                with self.assertRaises(MalformedProxyHeaderError, msg=f"Expected rejection for host={bad_host!r}"):
+                    reconstruct_external_url(fake_req)
+
+            # Valid forwarded hosts & port accepted cleanly
+            fake_req.headers = {"x-forwarded-proto": "https", "x-forwarded-host": "voice.example.com:8443"}
+            self.assertEqual(reconstruct_external_url(fake_req), "https://voice.example.com:8443/voice/twilio/twiml?a=1")
+
+            # Untrusted client still ignores forwarded headers completely (neither trusts nor errors)
+            fake_req.client = MagicMock(host="198.51.100.4")
+            fake_req.headers = {"x-forwarded-proto": "https", "x-forwarded-host": "evil.com?x=1"}
+            self.assertEqual(reconstruct_external_url(fake_req), "http://internal:8000/voice/twilio/twiml?a=1")
+
+        # VOXORA_PUBLIC_BASE_URL intact and takes precedence
+        with patch.dict(
+            os.environ,
+            {"VOXORA_PUBLIC_BASE_URL": "https://pub.example.com", "VOXORA_TRUSTED_PROXIES": "10.0.0.0/8"},
+        ):
+            self.assertEqual(reconstruct_external_url(fake_req), "https://pub.example.com/voice/twilio/twiml?a=1")
+
+        # Duplicate form parameters preserved in Twilio HMAC calculation
+        with patch.dict(os.environ, {"VOXORA_TWILIO_AUTH_TOKEN": token}):
+            tw_url = "http://testserver/voice/twilio/twiml"
+            dup_body = "Foo=1&Foo=2&Bar=abc"
+            dup_pairs = [("Foo", "1"), ("Foo", "2"), ("Bar", "abc")]
+            sig_pairs = compute_twilio_signature(token, tw_url, dup_pairs)
+            sig_collapsed = compute_twilio_signature(token, tw_url, {"Foo": "2", "Bar": "abc"})
+
+            r_collapsed = self.client.post(
+                "/voice/twilio/twiml",
+                content=dup_body,
+                headers={"Content-Type": "application/x-www-form-urlencoded", "X-Twilio-Signature": sig_collapsed},
+            )
+            self.assertEqual(r_collapsed.status_code, 403)
+
+            r_dup_ok = self.client.post(
+                "/voice/twilio/twiml",
+                content=dup_body,
+                headers={"Content-Type": "application/x-www-form-urlencoded", "X-Twilio-Signature": sig_pairs},
+            )
+            self.assertEqual(r_dup_ok.status_code, 200)
+
+            # Normal single-value form request
+            normal_body = "CallSid=CA123&From=%2B15550001"
+            sig_norm = compute_twilio_signature(token, tw_url, {"CallSid": "CA123", "From": "+15550001"})
+            self.assertEqual(
+                self.client.post(
+                    "/voice/twilio/twiml",
+                    content=normal_body,
+                    headers={"Content-Type": "application/x-www-form-urlencoded", "X-Twilio-Signature": sig_norm},
+                ).status_code,
+                200,
+            )
+
+    def test_ws11_3_production_websocket_wildcard_origin_rejected(self) -> None:
+        prod_base = {
+            "VOXORA_ENV": "production",
+            "VOXORA_MASTER_KEY": self.master_key,
+            "VOXORA_API_KEYS": "alice:k_alice",
+        }
+        # Test inside single prod TestClient to preserve production worker lock lifecycle cleanly
+        with patch.dict(os.environ, {**prod_base, "VOXORA_CORS_ORIGINS": "*"}):
+            with TestClient(app_module.app) as prod_client:
+                prof_resp = prod_client.post(
+                    "/profiles",
+                    headers={"X-API-Key": "k_alice"},
+                    files={"file": ("ref.wav", _make_clean_wav(), "audio/wav")},
+                    data={
+                        "name": "WS Wildcard Speaker",
+                        "subject_type": "self",
+                        "statement_version": "v1",
+                        "scope": '["tts_synthesis"]',
+                    },
+                )
+                self.assertEqual(prof_resp.status_code, 201, prof_resp.text)
+                pid = prof_resp.json()["profile_id"]
+
+                # Browser Origin rejected 4403 in production when wildcard '*' is set
+                t_wild = prod_client.post("/ws/ticket", headers={"X-API-Key": "k_alice"}).json()["ticket"]
+                with self.assertRaises(WebSocketDisconnect):
+                    with prod_client.websocket_connect(
+                        f"/ws/synthesize?ticket={t_wild}",
+                        headers={"Origin": "https://any-browser.example"},
+                    ):
+                        pass
+
+                # Non-browser client (no Origin) with valid ticket still succeeds
+                t_cli = prod_client.post("/ws/ticket", headers={"X-API-Key": "k_alice"}).json()["ticket"]
+                with prod_client.websocket_connect(f"/ws/synthesize?ticket={t_cli}") as ws:
+                    ws.send_json({"text": "Non browser OK", "voice_profile_id": pid})
+                    self.assertEqual(ws.receive_json()["event"], "ttfa")
+
+                # Switching dynamically to exact origin in production accepts exact match & rejects foreign origin
+                with patch.dict(os.environ, {**prod_base, "VOXORA_CORS_ORIGINS": "https://app.voxora.example"}):
+                    t_ok = prod_client.post("/ws/ticket", headers={"X-API-Key": "k_alice"}).json()["ticket"]
+                    with prod_client.websocket_connect(
+                        f"/ws/synthesize?ticket={t_ok}",
+                        headers={"Origin": "https://app.voxora.example"},
+                    ) as ws:
+                        ws.send_json({"text": "Exact origin OK", "voice_profile_id": pid})
+                        self.assertEqual(ws.receive_json()["event"], "ttfa")
+
+                    t_bad = prod_client.post("/ws/ticket", headers={"X-API-Key": "k_alice"}).json()["ticket"]
+                    with self.assertRaises(WebSocketDisconnect):
+                        with prod_client.websocket_connect(
+                            f"/ws/synthesize?ticket={t_bad}",
+                            headers={"Origin": "https://evil.example"},
+                        ):
+                            pass
 
 
 if __name__ == "__main__":

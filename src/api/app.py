@@ -38,6 +38,7 @@ from api.gateway import (
     validate_synthesize_request,
 )
 from api.integrations import (
+    MalformedProxyHeaderError,
     PWA_MANIFEST,
     SERVICE_WORKER_JS,
     build_alexa_response,
@@ -51,6 +52,7 @@ from api.integrations import (
 from api.security import (
     DynamicCORSMiddleware,
     MaxBodySizeMiddleware,
+    SingleWorkerFileLock,
     apply_security_headers,
     assert_profile_ownership,
     authenticate_request,
@@ -104,16 +106,25 @@ _DEFAULT_MAX_LISTENING_LOG_BYTES = 2 * 1024 * 1024
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     validate_production_config()
+    worker_lock: Optional[SingleWorkerFileLock] = None
+    if is_production_env():
+        lock_dir = os.getenv("VOXORA_STORAGE_DIR", "").strip() or getattr(voice_profile_manager, "storage_dir", None)
+        worker_lock = SingleWorkerFileLock(lock_dir)
+        worker_lock.acquire()
     try:
-        voice_profile_manager.retry_pending_deletions()
-    except Exception:
-        pass
-    if os.getenv("VOXORA_PRELOAD_MODEL") == "1":
         try:
-            voice_adapter.preload()
+            voice_profile_manager.retry_pending_deletions()
         except Exception:
             pass
-    yield
+        if os.getenv("VOXORA_PRELOAD_MODEL") == "1":
+            try:
+                voice_adapter.preload()
+            except Exception:
+                pass
+        yield
+    finally:
+        if worker_lock is not None:
+            worker_lock.release()
 
 
 app = FastAPI(title="VOXORA Voice Engine API", version="0.2.1", lifespan=lifespan)
@@ -1267,13 +1278,15 @@ async def _enforce_twilio_webhook_auth(request: Request, raw_body: bytes) -> Non
     token = os.getenv("VOXORA_TWILIO_AUTH_TOKEN", "").strip()
     if token:
         ctype = (request.headers.get("content-type") or "").lower()
-        form_params: Dict[str, str] = {}
+        form_params: List[Tuple[str, str]] = []
         if "application/x-www-form-urlencoded" in ctype and raw_body:
             from urllib.parse import parse_qsl
 
-            form_params = {k: v for k, v in parse_qsl(raw_body.decode("utf-8", errors="ignore"), keep_blank_values=True)}
+            form_params = parse_qsl(raw_body.decode("utf-8", errors="ignore"), keep_blank_values=True)
         try:
             external_url = reconstruct_external_url(request)
+        except MalformedProxyHeaderError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
         except ValueError as exc:
             raise HTTPException(status_code=500, detail=str(exc)) from exc
         ok, reason = verify_twilio_signature(

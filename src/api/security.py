@@ -9,6 +9,7 @@ import hmac
 import json
 import logging
 import os
+from pathlib import Path
 import re
 import secrets
 import threading
@@ -175,6 +176,117 @@ def validate_single_worker_config(explicit_workers: Optional[int] = None) -> int
             raise RuntimeError(f"Production startup blocked: {msg} Set workers=1.")
         logger.warning("%s Continuing in non-production mode only.", msg)
     return workers
+
+
+def _acquire_os_lock(fd: int) -> None:
+    """Acquire non-blocking exclusive OS kernel lock on file descriptor."""
+    if os.name == "nt":
+        import msvcrt
+
+        os.lseek(fd, 0, os.SEEK_SET)
+        msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+    else:
+        import fcntl
+
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+
+def _release_os_lock(fd: int) -> None:
+    """Release OS kernel lock on file descriptor."""
+    if os.name == "nt":
+        import msvcrt
+
+        os.lseek(fd, 0, os.SEEK_SET)
+        msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+    else:
+        import fcntl
+
+        fcntl.flock(fd, fcntl.LOCK_UN)
+
+
+class SingleWorkerFileLock:
+    """Exclusive OS-level non-blocking lock tied to storage_dir for single-worker production startup.
+
+    Enforces single-worker execution on the same host/filesystem even when launched via
+    ``uvicorn api.app:app --workers 2`` or external process managers that omit worker env vars.
+    Does not provide multi-host distributed coordination across separate hosts or filesystems.
+    """
+
+    LOCK_FILENAME = ".voxora_worker.lock"
+
+    def __init__(self, storage_dir: Optional[os.PathLike[str] | str] = None) -> None:
+        raw = storage_dir if storage_dir is not None else (os.getenv("VOXORA_STORAGE_DIR", "").strip() or "storage")
+        self.storage_dir = Path(raw)
+        self.lock_path = self.storage_dir / self.LOCK_FILENAME
+        self._fd: Optional[int] = None
+        self._mu = threading.Lock()
+
+    @property
+    def is_locked(self) -> bool:
+        with self._mu:
+            return self._fd is not None
+
+    def acquire(self) -> None:
+        with self._mu:
+            if self._fd is not None:
+                return
+            try:
+                if self.storage_dir.is_symlink():
+                    raise RuntimeError(
+                        f"Production startup blocked: symlink storage directory not permitted ({self.storage_dir})."
+                    )
+                self.storage_dir.mkdir(parents=True, exist_ok=True)
+                if self.lock_path.is_symlink():
+                    raise RuntimeError(
+                        f"Production startup blocked: symlink worker lock file not permitted ({self.lock_path})."
+                    )
+                flags = os.O_CREAT | os.O_RDWR
+                if hasattr(os, "O_BINARY"):
+                    flags |= os.O_BINARY
+                if hasattr(os, "O_NOFOLLOW"):
+                    flags |= os.O_NOFOLLOW
+                fd = os.open(str(self.lock_path), flags, 0o600)
+            except RuntimeError:
+                raise
+            except OSError as exc:
+                raise RuntimeError(
+                    f"Production startup blocked: unable to open single-worker lock '{self.lock_path}': {exc}"
+                ) from exc
+
+            try:
+                _acquire_os_lock(fd)
+            except OSError as exc:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+                raise RuntimeError(
+                    f"Production startup blocked: single-worker storage lock '{self.lock_path}' is already held "
+                    f"or unavailable ({exc}). Multi-worker execution on the same storage is unsupported."
+                ) from exc
+
+            try:
+                os.lseek(fd, 1, os.SEEK_SET)
+                os.write(fd, f"pid={os.getpid()}\n".encode("ascii"))
+            except OSError:
+                pass
+            self._fd = fd
+
+    def release(self) -> None:
+        with self._mu:
+            fd = self._fd
+            if fd is None:
+                return
+            self._fd = None
+            try:
+                _release_os_lock(fd)
+            except OSError:
+                pass
+            finally:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
 
 
 def validate_production_config(workers: Optional[int] = None) -> None:
@@ -783,6 +895,12 @@ def validate_websocket_origin(websocket: WebSocket) -> Tuple[bool, int, str]:
     configured = parse_cors_origins_env()
     if configured:
         if "*" in configured:
+            if is_production_env():
+                return (
+                    False,
+                    4403,
+                    "Wildcard VOXORA_CORS_ORIGINS='*' is disallowed for browser WebSocket connections in production.",
+                )
             return True, 1000, "ok"
         normalized_allowlist = {_normalize_origin(item) for item in configured}
         normalized_allowlist.discard(None)

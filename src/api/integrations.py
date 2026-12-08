@@ -12,12 +12,13 @@ import io
 import ipaddress
 import os
 import posixpath
+import re
 import socket
 import ssl
 import threading
 import time
 from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Tuple
-from urllib.parse import urlparse
+from urllib.parse import unquote, urlparse, urlsplit
 
 import certifi
 from cryptography import x509
@@ -247,6 +248,44 @@ def _is_trusted_proxy_ip(client_host: str, raw_trusted: str) -> bool:
     return False
 
 
+class MalformedProxyHeaderError(ValueError):
+    """Raised when a trusted proxy forwards an invalid or unsafe X-Forwarded-* host/proto header."""
+
+
+_PERCENT_ESCAPE_RE = re.compile(r"%(?![0-9A-Fa-f]{2})")
+
+
+def _validate_forwarded_host(xf_host: str) -> str:
+    """Strictly validate a forwarded Host[:Port] header; reject ?, #, slashes, userinfo, whitespace."""
+    if not xf_host:
+        raise MalformedProxyHeaderError("Empty X-Forwarded-Host header.")
+    if any(ch in xf_host for ch in ("?", "#", "/", "\\", "@", " ", "\t", "\r", "\n")) or any(
+        ord(ch) < 32 or ord(ch) == 127 for ch in xf_host
+    ):
+        raise MalformedProxyHeaderError("Malformed or unsafe characters in X-Forwarded-Host.")
+    try:
+        parsed = urlsplit(f"http://{xf_host}")
+    except ValueError as exc:
+        raise MalformedProxyHeaderError("Unparseable X-Forwarded-Host header.") from exc
+    if (
+        not parsed.netloc
+        or not parsed.hostname
+        or parsed.path
+        or parsed.query
+        or parsed.fragment
+        or parsed.username is not None
+        or parsed.password is not None
+    ):
+        raise MalformedProxyHeaderError("Invalid X-Forwarded-Host format.")
+    try:
+        port = parsed.port
+    except ValueError as exc:
+        raise MalformedProxyHeaderError("Invalid port in X-Forwarded-Host.") from exc
+    if port is not None and not (1 <= port <= 65535):
+        raise MalformedProxyHeaderError("Out-of-range port in X-Forwarded-Host.")
+    return parsed.netloc
+
+
 def reconstruct_external_url(request: Any) -> str:
     """Reconstruct the externally visible URL for webhook signature verification.
 
@@ -278,22 +317,33 @@ def reconstruct_external_url(request: Any) -> str:
     client_obj = getattr(request, "client", None)
     client_host = getattr(client_obj, "host", "") if client_obj is not None else ""
     if trusted_raw and _is_trusted_proxy_ip(client_host, trusted_raw):
-        xf_proto = _first_header_value(request.headers.get("x-forwarded-proto")).lower()
-        xf_host = _first_header_value(request.headers.get("x-forwarded-host"))
-        xf_port = _first_header_value(request.headers.get("x-forwarded-port"))
+        xf_proto_raw = request.headers.get("x-forwarded-proto")
+        xf_host_raw = request.headers.get("x-forwarded-host")
+        xf_port_raw = request.headers.get("x-forwarded-port")
 
-        scheme = xf_proto if xf_proto in ("http", "https") else (getattr(request.url, "scheme", None) or "http")
+        xf_proto = _first_header_value(xf_proto_raw).lower()
+        if xf_proto_raw is not None:
+            if xf_proto not in ("http", "https"):
+                raise MalformedProxyHeaderError("Invalid X-Forwarded-Proto header.")
+            scheme = xf_proto
+        else:
+            scheme = (getattr(request.url, "scheme", None) or "http").lower()
+
         netloc = getattr(request.url, "netloc", "") or ""
-        if xf_host and not any(ch in xf_host for ch in ("/", "\\", "@", " ", "\r", "\n", "\t")):
-            netloc = xf_host
-        if xf_port.isdigit():
+        if xf_host_raw is not None:
+            netloc = _validate_forwarded_host(_first_header_value(xf_host_raw))
+
+        xf_port = _first_header_value(xf_port_raw)
+        if xf_port_raw is not None:
+            if not xf_port.isdigit() or not (1 <= int(xf_port) <= 65535):
+                raise MalformedProxyHeaderError("Invalid X-Forwarded-Port header.")
             port_num = int(xf_port)
             has_port = (
                 (netloc.startswith("[") and "]:" in netloc)
                 or (not netloc.startswith("[") and ":" in netloc)
             )
             is_default_port = (scheme == "http" and port_num == 80) or (scheme == "https" and port_num == 443)
-            if 1 <= port_num <= 65535 and not has_port and not is_default_port and netloc:
+            if not has_port and not is_default_port and netloc:
                 netloc = f"{netloc}:{port_num}"
         if netloc:
             return f"{scheme}://{netloc}{req_path}{query_suffix}"
@@ -302,11 +352,11 @@ def reconstruct_external_url(request: Any) -> str:
 
 
 def validate_alexa_cert_chain_url(cert_url: Optional[str]) -> Tuple[bool, str]:
-    """Validate Alexa SignatureCertChainUrl host, scheme, port, userinfo, and normalized /echo.api/ path."""
+    """Validate Alexa SignatureCertChainUrl host, scheme, port, userinfo, encoding, and /echo.api/ path."""
     if not cert_url or not cert_url.strip():
         return False, "Missing SignatureCertChainUrl header."
     raw = cert_url.strip()
-    if "\\" in raw or any(ord(c) < 32 for c in raw):
+    if "\\" in raw or any(ord(c) < 32 or ord(c) == 127 for c in raw):
         return False, "SignatureCertChainUrl contains invalid characters."
     try:
         parsed = urlparse(raw)
@@ -320,10 +370,25 @@ def validate_alexa_cert_chain_url(cert_url: Optional[str]) -> Tuple[bool, str]:
         return False, "SignatureCertChainUrl hostname must be s3.amazonaws.com."
     if parsed.port is not None and parsed.port != 443:
         return False, "SignatureCertChainUrl port must be 443 if specified."
+
     raw_path = parsed.path or ""
-    if "/../" in raw_path or raw_path.endswith("/.."):
+    if _PERCENT_ESCAPE_RE.search(raw_path):
+        return False, "SignatureCertChainUrl path contains malformed percent-encoding."
+    raw_low = raw_path.lower()
+    if "%2f" in raw_low or "%5c" in raw_low:
+        return False, "SignatureCertChainUrl path must not contain encoded path separators."
+
+    decoded_path = unquote(raw_path)
+    if unquote(decoded_path) != decoded_path:
+        return False, "SignatureCertChainUrl path must not contain ambiguous double-encoding."
+    if "\\" in decoded_path or any(ord(c) < 32 or ord(c) == 127 for c in decoded_path):
+        return False, "SignatureCertChainUrl decoded path contains unsafe characters."
+
+    segments = decoded_path.split("/")
+    if any(seg in (".", "..") for seg in segments):
         return False, "SignatureCertChainUrl path must not contain traversal segments."
-    norm_path = posixpath.normpath(raw_path)
+
+    norm_path = posixpath.normpath(decoded_path)
     if not (norm_path == "/echo.api" or norm_path.startswith("/echo.api/")):
         return False, "SignatureCertChainUrl path must begin with /echo.api/."
     return True, "ok"
