@@ -376,10 +376,18 @@ class VoxoraClient:
     def delete_profile(self, profile_id: str) -> Dict[str, Any]:
         return self._request("DELETE", f"/profiles/{profile_id}").json()
 
-    def consent_challenge(self, subject_name: str = "speaker") -> Dict[str, Any]:
+    def consent_challenge(
+        self, subject_name: str = "speaker", *, profile_id: Optional[str] = None
+    ) -> Dict[str, Any]:
+        form: Dict[str, Any] = {"subject_name": subject_name}
+        if profile_id is not None:
+            form["profile_id"] = profile_id
         return self._request(
-            "POST", "/profiles/consent-challenge", data={"subject_name": subject_name}
+            "POST", "/profiles/consent-challenge", data=form
         ).json()
+
+    def ws_ticket(self, operation: str = "/ws/synthesize") -> Dict[str, Any]:
+        return self._request("POST", "/ws/ticket", json={"operation": operation}).json()
 
     def verify_consent(
         self,
@@ -737,12 +745,20 @@ class AsyncVoxoraClient:
     async def delete_profile(self, profile_id: str) -> Dict[str, Any]:
         return (await self._request("DELETE", f"/profiles/{profile_id}")).json()
 
-    async def consent_challenge(self, subject_name: str = "speaker") -> Dict[str, Any]:
+    async def consent_challenge(
+        self, subject_name: str = "speaker", *, profile_id: Optional[str] = None
+    ) -> Dict[str, Any]:
+        form: Dict[str, Any] = {"subject_name": subject_name}
+        if profile_id is not None:
+            form["profile_id"] = profile_id
         return (
             await self._request(
-                "POST", "/profiles/consent-challenge", data={"subject_name": subject_name}
+                "POST", "/profiles/consent-challenge", data=form
             )
         ).json()
+
+    async def ws_ticket(self, operation: str = "/ws/synthesize") -> Dict[str, Any]:
+        return (await self._request("POST", "/ws/ticket", json={"operation": operation})).json()
 
     async def verify_consent(
         self,

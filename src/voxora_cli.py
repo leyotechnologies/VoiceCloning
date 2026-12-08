@@ -145,6 +145,11 @@ def collect_doctor_report() -> Dict[str, Any]:
 
 def _cmd_serve(args: argparse.Namespace) -> int:
     import uvicorn
+    from api.security import validate_single_worker_config
+
+    if args.workers is not None and int(args.workers) < 1:
+        raise ValueError("--workers must be >= 1")
+    validate_single_worker_config(args.workers)
 
     if args.preload:
         os.environ["VOXORA_PRELOAD_MODEL"] = "1"
@@ -316,7 +321,7 @@ def _cmd_profile_delete(args: argparse.Namespace) -> int:
 
 def _cmd_profile_consent_challenge(args: argparse.Namespace) -> int:
     with _make_client(args) as client:
-        res = client.consent_challenge(subject_name=args.name)
+        res = client.consent_challenge(subject_name=args.name, profile_id=args.profile_id)
     lines = [
         f"Challenge ID: {res.get('challenge_id')}",
         f"Phrase:       {res.get('phrase')}",
@@ -551,7 +556,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_serve.add_argument("--port", type=int, default=int(os.getenv("VOXORA_PORT", "8000")))
     p_serve.add_argument("--reload", action="store_true")
     p_serve.add_argument("--preload", action="store_true", help="Preload OmniVoice model on startup")
-    p_serve.add_argument("--workers", type=int, default=1)
+    p_serve.add_argument(
+        "--workers",
+        type=int,
+        default=1,
+        help="Worker process count (must remain 1 in VOXORA_ENV=production due to process-local security/GPU state)",
+    )
     p_serve.set_defaults(func=_cmd_serve)
 
     # keygen
@@ -616,6 +626,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_pch = prof_sub.add_parser("consent-challenge", parents=[common], help="Generate a spoken consent anti-replay phrase")
     p_pch.add_argument("--name", default="speaker")
+    p_pch.add_argument("--profile-id", default=None, help="Bind challenge to a specific voice profile ID")
     p_pch.set_defaults(func=_cmd_profile_consent_challenge)
 
     p_pver = prof_sub.add_parser("verify-consent", parents=[common], help="Verify spoken consent audio against a profile")
