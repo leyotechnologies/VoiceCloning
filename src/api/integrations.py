@@ -1,15 +1,17 @@
-"""Platform integration helpers: Whisper ASR (T8.1), Alexa Skill (T8.5), Twilio 8kHz (T8.7), PWA manifest (T8.6)."""
+"""Platform integration helpers: Whisper ASR (T8.1), Alexa Skill (T8.5), Twilio 8kHz (T8.7), PWA manifest & SW (T8.6)."""
 
 from __future__ import annotations
 
 import gc
 import io
-from typing import Any, Dict, Optional
+from typing import Any, Callable, Dict, Optional
 
 import numpy as np
 import soundfile as sf
 import torch
 import torchaudio
+
+from engine.exceptions.errors import InvalidInputError
 
 PWA_MANIFEST: Dict[str, Any] = {
     "name": "VOXORA Voice Cloning & Agent",
@@ -20,6 +22,73 @@ PWA_MANIFEST: Dict[str, Any] = {
     "theme_color": "#38bdf8",
     "description": "Consent-enforced local multilingual voice cloning dashboard and mobile PWA.",
 }
+
+SERVICE_WORKER_JS = """const CACHE_NAME = 'voxora-pwa-v1';
+const APP_SHELL = ['/dashboard', '/manifest.webmanifest'];
+
+self.addEventListener('install', (event) => {
+  event.waitUntil(
+    caches.open(CACHE_NAME).then((cache) => cache.addAll(APP_SHELL)).catch(() => undefined)
+  );
+  self.skipWaiting();
+});
+
+self.addEventListener('activate', (event) => {
+  event.waitUntil(self.clients.claim());
+});
+
+self.addEventListener('fetch', (event) => {
+  if (event.request.method !== 'GET') return;
+  event.respondWith(
+    fetch(event.request).catch(() => caches.match(event.request))
+  );
+});
+"""
+
+_CACHED_SCORER: Any = None
+
+
+def _decode_mono_float32(wav_bytes: bytes) -> tuple[np.ndarray, int]:
+    try:
+        data, sr = sf.read(io.BytesIO(wav_bytes), dtype="float32")
+    except Exception as exc:
+        raise InvalidInputError(f"Invalid WAV audio payload: {exc}") from exc
+    if data.ndim > 1:
+        data = np.mean(data, axis=1, dtype=np.float32)
+    else:
+        data = data.astype(np.float32, copy=False)
+    if data.size == 0 or not np.isfinite(data).all():
+        raise InvalidInputError("Audio payload is empty or contains non-finite samples.")
+    return data, int(sr)
+
+
+def compute_speaker_similarity_from_wav(
+    spoken_wav: bytes,
+    enrollment_wav: bytes,
+    *,
+    embedding_fn: Optional[Callable[[np.ndarray, int], np.ndarray]] = None,
+) -> float:
+    """Compute cosine speaker similarity between spoken consent WAV and enrollment WAV."""
+    global _CACHED_SCORER
+    mono_spoken, sr_spoken = _decode_mono_float32(spoken_wav)
+    mono_enroll, sr_enroll = _decode_mono_float32(enrollment_wav)
+
+    if embedding_fn is not None:
+        vec_a = np.asarray(embedding_fn(mono_spoken, sr_spoken), dtype=np.float32).reshape(-1)
+        vec_b = np.asarray(embedding_fn(mono_enroll, sr_enroll), dtype=np.float32).reshape(-1)
+    else:
+        if _CACHED_SCORER is None:
+            from evaluation.speaker_sim import SpeakerSimilarityScorer
+
+            _CACHED_SCORER = SpeakerSimilarityScorer(local_files_only=True)
+        vec_a = _CACHED_SCORER.extract_embedding_from_array(mono_spoken, sr_spoken).detach().cpu().numpy().reshape(-1)
+        vec_b = _CACHED_SCORER.extract_embedding_from_array(mono_enroll, sr_enroll).detach().cpu().numpy().reshape(-1)
+
+    denom = float(np.linalg.norm(vec_a) * np.linalg.norm(vec_b))
+    if denom <= 1e-8:
+        return 0.0
+    sim = float(np.dot(vec_a, vec_b) / denom)
+    return max(-1.0, min(1.0, sim))
 
 
 def transcribe_audio_bytes(
