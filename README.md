@@ -209,7 +209,7 @@ with VoxoraClient("http://127.0.0.1:8000", api_key="your-api-key") as client:
 `VoxoraClient` and `AsyncVoxoraClient` cover `health()`, `ready()`, `metrics()`, `languages()`, profile CRUD + `consent_challenge()` / `verify_consent()`, `synthesize()`, `synthesize_long()`, `synthesize_stream()`, `synthesize_batch()`, `preprocess_text()`, `rewrite_text()`, `verify_watermark()`, `agent_chat()`, and `transcribe()`.
 
 ### 3. Docker & Docker Compose
-Build and run with persistent `./storage`, `./models`, and `./outputs` mounts (runs as non-root `voxora` user with `libsndfile1`, `ffmpeg`, and a `/health` `HEALTHCHECK`):
+Build and run with persistent `./storage`, `./models`, and `./outputs` mounts (runs as non-root `voxora` user with `libsndfile1`, `ffmpeg`, single-worker API concurrency, and a `/health` `HEALTHCHECK`):
 ```bash
 # Generate a master key in .env first
 python scripts/gen_key.py >> .env

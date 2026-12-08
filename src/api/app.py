@@ -43,6 +43,7 @@ from api.integrations import (
     build_alexa_response,
     build_twilio_twiml,
     compute_speaker_similarity_from_wav,
+    reconstruct_external_url,
     transcribe_audio_bytes,
     verify_alexa_request,
     verify_twilio_signature,
@@ -392,7 +393,7 @@ def _authorize_profile_for_synthesis(
                 raise ConsentRevokedError(f"Consent revoked for profile {profile_id}")
             if use_context:
                 check_consent_scope(consent, use_context=use_context)
-        if voice_profile.get("third_party") is True and voice_profile.get("spoken_consent_verified") is not True:
+        if not voice_profile_manager.is_third_party_consent_satisfied(voice_profile):
             raise ConsentError(
                 "Third-party voice profile requires completed spoken consent verification before synthesis."
             )
@@ -754,6 +755,7 @@ async def synthesize_stream(request: Request, body: SynthesizeRequestModel):
                 yield (json.dumps(chunk_payload) + "\n").encode("utf-8")
         finally:
             cancel_event.set()
+            gpu_coordinator.notify_waiters()
             try:
                 await worker_task
             except Exception:
@@ -779,7 +781,7 @@ async def ws_synthesize(websocket: WebSocket):
         websocket, expected_operation="/ws/synthesize"
     )
     if not allowed:
-        status_num = 429 if close_code == 4429 else 401
+        status_num = 403 if close_code == 4403 else (429 if close_code == 4429 else 401)
         metrics_registry.record(ok=False, status_code=status_num)
         try:
             await websocket.close(code=close_code, reason=reason[:120])
@@ -867,6 +869,7 @@ async def ws_synthesize(websocket: WebSocket):
             pass
     finally:
         cancel_event.set()
+        gpu_coordinator.notify_waiters()
         if worker_task is not None:
             try:
                 await worker_task
@@ -1269,9 +1272,13 @@ async def _enforce_twilio_webhook_auth(request: Request, raw_body: bytes) -> Non
             from urllib.parse import parse_qsl
 
             form_params = {k: v for k, v in parse_qsl(raw_body.decode("utf-8", errors="ignore"), keep_blank_values=True)}
+        try:
+            external_url = reconstruct_external_url(request)
+        except ValueError as exc:
+            raise HTTPException(status_code=500, detail=str(exc)) from exc
         ok, reason = verify_twilio_signature(
             auth_token=token,
-            url=str(request.url),
+            url=external_url,
             provided_signature=request.headers.get("x-twilio-signature"),
             form_params=form_params,
             raw_body=raw_body if raw_body else None,
@@ -1304,12 +1311,14 @@ async def twilio_twiml_webhook(
 async def twilio_8khz_audio(request: Request, body: SynthesizeRequestModel):
     raw_body = await request.body()
     await _enforce_twilio_webhook_auth(request, raw_body)
-    # Twilio requests verified via X-Twilio-Signature authorize profile only against caller API key if supplied
     has_key_header = bool(request.headers.get("x-api-key") or request.headers.get("authorization"))
-    owner_id = authenticate_request(request) if has_key_header else None
-    enforce_ownership = bool(has_key_header or not os.getenv("VOXORA_TWILIO_AUTH_TOKEN", "").strip())
+    if has_key_header:
+        owner_id = authenticate_request(request)
+    else:
+        owner_id = os.getenv("VOXORA_TWILIO_OWNER_ID", "").strip() or None
+    # Ownership & quarantined unowned-legacy profile protection apply consistently across API and webhooks
     _authorize_profile_for_synthesis(
-        body.voice_profile_id, owner_id, use_context="tts_synthesis", enforce_ownership=enforce_ownership
+        body.voice_profile_id, owner_id, use_context="tts_synthesis", enforce_ownership=True
     )
 
     cancel_event = threading.Event()
@@ -1319,7 +1328,7 @@ async def twilio_8khz_audio(request: Request, body: SynthesizeRequestModel):
             body.voice_profile_id,
             owner_id,
             use_context="tts_synthesis",
-            enforce_ownership=enforce_ownership,
+            enforce_ownership=True,
         )
         wav_bytes = voice_adapter.synthesize_long(
             body.text, live_profile, params=body.params or {}, profile_manager=voice_profile_manager

@@ -3,20 +3,28 @@
 from __future__ import annotations
 
 import base64
+from collections import OrderedDict
 from datetime import datetime, timezone
 import gc
 import hashlib
 import hmac
 import io
+import ipaddress
 import os
 import posixpath
-from typing import Any, Callable, Dict, Iterable, Mapping, Optional, Tuple
+import socket
+import ssl
+import threading
+import time
+from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Tuple
 from urllib.parse import urlparse
 
+import certifi
 from cryptography import x509
 from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives import hashes
-from cryptography.hazmat.primitives.asymmetric import padding
+from cryptography.hazmat.primitives.asymmetric import padding, rsa
+from cryptography.x509.verification import Criticality, ExtensionPolicy, PolicyBuilder, Store, VerificationError
 import httpx
 import numpy as np
 import soundfile as sf
@@ -199,36 +207,234 @@ def verify_twilio_signature(
     return True, "ok"
 
 
-_ALEXA_CERT_CACHE: Dict[str, bytes] = {}
+_MAX_ALEXA_CERT_BYTES = 262144
+_ALEXA_CERT_CACHE_MAX_ENTRIES = 32
+_ALEXA_CERT_CACHE_DEFAULT_TTL_S = 3600.0
+_ALEXA_CACHE_LOCK = threading.Lock()
+_ALEXA_CERT_CACHE: "OrderedDict[str, Tuple[float, bytes]]" = OrderedDict()
+
+
+def clear_alexa_cert_cache() -> None:
+    """Clear the bounded Alexa X.509 certificate cache."""
+    with _ALEXA_CACHE_LOCK:
+        _ALEXA_CERT_CACHE.clear()
+
+
+def _first_header_value(raw: Optional[str]) -> str:
+    if not raw:
+        return ""
+    return raw.split(",", 1)[0].strip()
+
+
+def _is_trusted_proxy_ip(client_host: str, raw_trusted: str) -> bool:
+    host = (client_host or "").strip()
+    if not host or not raw_trusted.strip():
+        return False
+    try:
+        client_ip = ipaddress.ip_address(host.split("%", 1)[0])
+    except ValueError:
+        return False
+    for entry in raw_trusted.split(","):
+        candidate = entry.strip()
+        if not candidate:
+            continue
+        try:
+            net = ipaddress.ip_network(candidate, strict=False)
+        except ValueError:
+            continue
+        if client_ip in net:
+            return True
+    return False
+
+
+def reconstruct_external_url(request: Any) -> str:
+    """Reconstruct the externally visible URL for webhook signature verification.
+
+    Priority:
+    1. Configured ``VOXORA_PUBLIC_BASE_URL`` (recommended for TLS-terminating reverse proxies).
+    2. ``X-Forwarded-Proto`` / ``X-Forwarded-Host`` / ``X-Forwarded-Port`` headers, ONLY when
+       ``request.client.host`` matches an IP/CIDR in ``VOXORA_TRUSTED_PROXIES``.
+    3. Direct ``str(request.url)`` (all untrusted forwarded headers are ignored).
+    """
+    raw_query = getattr(request.url, "query", "") or ""
+    query_suffix = f"?{raw_query}" if raw_query else ""
+    req_path = getattr(request.url, "path", "") or "/"
+
+    public_base = os.getenv("VOXORA_PUBLIC_BASE_URL", "").strip()
+    if public_base:
+        parsed_base = urlparse(public_base)
+        scheme = (parsed_base.scheme or "").lower()
+        if (
+            scheme not in ("http", "https")
+            or not parsed_base.netloc
+            or parsed_base.username is not None
+            or parsed_base.password is not None
+        ):
+            raise ValueError("Invalid VOXORA_PUBLIC_BASE_URL configuration.")
+        base_path = parsed_base.path.rstrip("/")
+        return f"{scheme}://{parsed_base.netloc}{base_path}{req_path}{query_suffix}"
+
+    trusted_raw = os.getenv("VOXORA_TRUSTED_PROXIES", "").strip()
+    client_obj = getattr(request, "client", None)
+    client_host = getattr(client_obj, "host", "") if client_obj is not None else ""
+    if trusted_raw and _is_trusted_proxy_ip(client_host, trusted_raw):
+        xf_proto = _first_header_value(request.headers.get("x-forwarded-proto")).lower()
+        xf_host = _first_header_value(request.headers.get("x-forwarded-host"))
+        xf_port = _first_header_value(request.headers.get("x-forwarded-port"))
+
+        scheme = xf_proto if xf_proto in ("http", "https") else (getattr(request.url, "scheme", None) or "http")
+        netloc = getattr(request.url, "netloc", "") or ""
+        if xf_host and not any(ch in xf_host for ch in ("/", "\\", "@", " ", "\r", "\n", "\t")):
+            netloc = xf_host
+        if xf_port.isdigit():
+            port_num = int(xf_port)
+            has_port = (
+                (netloc.startswith("[") and "]:" in netloc)
+                or (not netloc.startswith("[") and ":" in netloc)
+            )
+            is_default_port = (scheme == "http" and port_num == 80) or (scheme == "https" and port_num == 443)
+            if 1 <= port_num <= 65535 and not has_port and not is_default_port and netloc:
+                netloc = f"{netloc}:{port_num}"
+        if netloc:
+            return f"{scheme}://{netloc}{req_path}{query_suffix}"
+
+    return str(request.url)
 
 
 def validate_alexa_cert_chain_url(cert_url: Optional[str]) -> Tuple[bool, str]:
-    """Validate Alexa SignatureCertChainUrl host, scheme, port, and normalized /echo.api/ path."""
+    """Validate Alexa SignatureCertChainUrl host, scheme, port, userinfo, and normalized /echo.api/ path."""
     if not cert_url or not cert_url.strip():
         return False, "Missing SignatureCertChainUrl header."
-    parsed = urlparse(cert_url.strip())
+    raw = cert_url.strip()
+    if "\\" in raw or any(ord(c) < 32 for c in raw):
+        return False, "SignatureCertChainUrl contains invalid characters."
+    try:
+        parsed = urlparse(raw)
+    except ValueError:
+        return False, "Malformed SignatureCertChainUrl."
     if parsed.scheme.lower() != "https":
         return False, "SignatureCertChainUrl must use https."
+    if parsed.username is not None or parsed.password is not None:
+        return False, "SignatureCertChainUrl must not contain userinfo credentials."
     if (parsed.hostname or "").lower() != "s3.amazonaws.com":
         return False, "SignatureCertChainUrl hostname must be s3.amazonaws.com."
     if parsed.port is not None and parsed.port != 443:
         return False, "SignatureCertChainUrl port must be 443 if specified."
-    norm_path = posixpath.normpath(parsed.path or "")
+    raw_path = parsed.path or ""
+    if "/../" in raw_path or raw_path.endswith("/.."):
+        return False, "SignatureCertChainUrl path must not contain traversal segments."
+    norm_path = posixpath.normpath(raw_path)
     if not (norm_path == "/echo.api" or norm_path.startswith("/echo.api/")):
         return False, "SignatureCertChainUrl path must begin with /echo.api/."
     return True, "ok"
 
 
-def fetch_alexa_signing_cert_pem(cert_url: str) -> bytes:
-    """Download and cache Alexa X.509 signing certificate chain PEM."""
-    cached = _ALEXA_CERT_CACHE.get(cert_url)
-    if cached is not None:
-        return cached
-    resp = httpx.get(cert_url, timeout=5.0, follow_redirects=False)
-    resp.raise_for_status()
-    pem = resp.content
-    _ALEXA_CERT_CACHE[cert_url] = pem
+def _validate_public_dns_ips(hostname: str, port: int = 443) -> None:
+    """Resolve host and reject private, loopback, link-local, multicast, or reserved IPs (SSRF protection)."""
+    try:
+        infos = socket.getaddrinfo(hostname, port, type=socket.SOCK_STREAM)
+    except OSError as exc:
+        raise ValueError(f"Unable to resolve Alexa certificate host '{hostname}': {exc}") from exc
+    if not infos:
+        raise ValueError(f"No DNS addresses returned for '{hostname}'.")
+    for _, _, _, _, sockaddr in infos:
+        addr_str = str(sockaddr[0]).split("%", 1)[0]
+        ip_obj = ipaddress.ip_address(addr_str)
+        if (
+            ip_obj.is_private
+            or ip_obj.is_loopback
+            or ip_obj.is_link_local
+            or ip_obj.is_multicast
+            or ip_obj.is_reserved
+            or ip_obj.is_unspecified
+        ):
+            raise ValueError(f"Resolved IP {ip_obj} for '{hostname}' is non-public and blocked.")
+
+
+def fetch_alexa_signing_cert_pem(
+    cert_url: str,
+    *,
+    ttl_s: Optional[float] = None,
+    max_bytes: int = _MAX_ALEXA_CERT_BYTES,
+) -> bytes:
+    """Download and cache Alexa X.509 signing certificate chain PEM with SSRF, size, and TTL bounds."""
+    ok_url, url_reason = validate_alexa_cert_chain_url(cert_url)
+    if not ok_url:
+        raise ValueError(url_reason)
+
+    eff_ttl = ttl_s
+    if eff_ttl is None:
+        raw_ttl = os.getenv("VOXORA_ALEXA_CERT_CACHE_TTL_S", str(_ALEXA_CERT_CACHE_DEFAULT_TTL_S)).strip()
+        try:
+            eff_ttl = max(1.0, float(raw_ttl))
+        except ValueError:
+            eff_ttl = _ALEXA_CERT_CACHE_DEFAULT_TTL_S
+    now = time.monotonic()
+    with _ALEXA_CACHE_LOCK:
+        expired_keys = [k for k, (exp, _) in _ALEXA_CERT_CACHE.items() if exp <= now]
+        for k in expired_keys:
+            _ALEXA_CERT_CACHE.pop(k, None)
+        entry = _ALEXA_CERT_CACHE.get(cert_url)
+        if entry is not None:
+            _ALEXA_CERT_CACHE.move_to_end(cert_url)
+            return entry[1]
+
+    parsed = urlparse(cert_url.strip())
+    _validate_public_dns_ips(parsed.hostname or "", 443)
+
+    chunks: List[bytes] = []
+    total = 0
+    with httpx.Client(timeout=5.0, follow_redirects=False) as client:
+        with client.stream("GET", cert_url) as resp:
+            if 300 <= resp.status_code < 400:
+                raise ValueError(f"Alexa certificate download attempted disallowed HTTP redirect ({resp.status_code}).")
+            resp.raise_for_status()
+            raw_len = resp.headers.get("content-length")
+            if raw_len and raw_len.strip().isdigit() and int(raw_len.strip()) > max_bytes:
+                raise ValueError(f"Alexa certificate response exceeds maximum size ({max_bytes} bytes).")
+            for chunk in resp.iter_bytes():
+                if not chunk:
+                    continue
+                total += len(chunk)
+                if total > max_bytes:
+                    raise ValueError(f"Alexa certificate download exceeded maximum size ({max_bytes} bytes).")
+                chunks.append(chunk)
+    pem = b"".join(chunks)
+
+    with _ALEXA_CACHE_LOCK:
+        now_store = time.monotonic()
+        expired_keys = [k for k, (exp, _) in _ALEXA_CERT_CACHE.items() if exp <= now_store]
+        for k in expired_keys:
+            _ALEXA_CERT_CACHE.pop(k, None)
+        while len(_ALEXA_CERT_CACHE) >= _ALEXA_CERT_CACHE_MAX_ENTRIES:
+            _ALEXA_CERT_CACHE.popitem(last=False)
+        _ALEXA_CERT_CACHE[cert_url] = (now_store + eff_ttl, pem)
+        _ALEXA_CERT_CACHE.move_to_end(cert_url)
     return pem
+
+
+def _load_alexa_trusted_roots(ca_bundle_pem: Optional[bytes] = None) -> List[x509.Certificate]:
+    """Load trusted CA root certificates for Alexa chain verification (explicit override or system/certifi CA)."""
+    raw_pem: Optional[bytes] = ca_bundle_pem
+    if raw_pem is None:
+        env_ca_pem = os.getenv("VOXORA_ALEXA_CA_PEM", "").strip()
+        if env_ca_pem:
+            raw_pem = env_ca_pem.encode("utf-8")
+    if raw_pem is None:
+        env_ca_file = os.getenv("VOXORA_ALEXA_CA_BUNDLE", "").strip()
+        if env_ca_file:
+            with open(env_ca_file, "rb") as fh:
+                raw_pem = fh.read()
+    if raw_pem is None:
+        ca_path = certifi.where() or ssl.get_default_verify_paths().cafile
+        if not ca_path:
+            raise ValueError("No trusted CA bundle available for Alexa certificate chain verification.")
+        with open(ca_path, "rb") as fh:
+            raw_pem = fh.read()
+    roots = x509.load_pem_x509_certificates(raw_pem)
+    if not roots:
+        raise ValueError("Trusted CA bundle contains no valid X.509 certificates.")
+    return roots
 
 
 def _parse_iso_utc(raw_ts: Any) -> Optional[datetime]:
@@ -254,8 +460,9 @@ def verify_alexa_request(
     expected_skill_id: Optional[str] = None,
     max_timestamp_skew_s: float = 150.0,
     cert_fetcher: Optional[Callable[[str], bytes]] = None,
+    ca_bundle_pem: Optional[bytes] = None,
 ) -> Tuple[bool, str]:
-    """Verify Alexa Custom Skill request per Amazon signing, cert SAN, timestamp, and skill ID rules."""
+    """Verify Alexa Custom Skill request against trusted X.509 CA chain, SAN, RSA sig, timestamp, and skill ID."""
     low_headers = {k.lower(): v for k, v in headers.items()}
     cert_url = low_headers.get("signaturecertchainurl")
     ok_url, url_reason = validate_alexa_cert_chain_url(cert_url)
@@ -303,34 +510,43 @@ def verify_alexa_request(
         except Exception as exc:
             return False, f"Failed to retrieve Alexa signing certificate: {exc}"
 
+    if len(cert_pem) > _MAX_ALEXA_CERT_BYTES:
+        return False, f"Alexa signing certificate bundle exceeds maximum allowed size ({_MAX_ALEXA_CERT_BYTES} bytes)."
+
     try:
-        cert = x509.load_pem_x509_certificate(cert_pem)
+        certs = x509.load_pem_x509_certificates(cert_pem)
     except Exception as exc:
         return False, f"Invalid Alexa X.509 signing certificate: {exc}"
+    if not certs:
+        return False, "Alexa signing certificate bundle is empty."
 
-    not_before = (
-        cert.not_valid_before_utc
-        if hasattr(cert, "not_valid_before_utc")
-        else cert.not_valid_before.replace(tzinfo=timezone.utc)
-    )
-    not_after = (
-        cert.not_valid_after_utc
-        if hasattr(cert, "not_valid_after_utc")
-        else cert.not_valid_after.replace(tzinfo=timezone.utc)
-    )
-    if not (not_before <= now <= not_after):
-        return False, "Alexa signing certificate is expired or not yet valid."
+    leaf = certs[0]
+    intermediates = certs[1:]
+
+    pub_key = leaf.public_key()
+    if not isinstance(pub_key, rsa.RSAPublicKey) or pub_key.key_size < 2048:
+        return False, "Alexa signing certificate must use >=2048-bit RSA public key."
 
     try:
-        san_ext = cert.extensions.get_extension_for_oid(x509.ExtensionOID.SUBJECT_ALTERNATIVE_NAME)
-        dns_names = [n.lower() for n in san_ext.value.get_values_for_type(x509.DNSName)]
-    except Exception:
-        dns_names = []
-    if "echo-api.amazon.com" not in dns_names:
-        return False, "Alexa certificate SAN does not include echo-api.amazon.com."
+        ca_roots = _load_alexa_trusted_roots(ca_bundle_pem=ca_bundle_pem)
+        ca_policy = ExtensionPolicy.permit_all().require_present(
+            x509.BasicConstraints, Criticality.CRITICAL, None
+        )
+        ee_policy = ExtensionPolicy.permit_all().require_present(
+            x509.SubjectAlternativeName, Criticality.AGNOSTIC, None
+        )
+        verifier = (
+            PolicyBuilder()
+            .store(Store(ca_roots))
+            .time(now)
+            .extension_policies(ca_policy=ca_policy, ee_policy=ee_policy)
+            .build_server_verifier(x509.DNSName("echo-api.amazon.com"))
+        )
+        verifier.verify(leaf, intermediates)
+    except (VerificationError, Exception) as exc:
+        return False, f"Alexa X.509 certificate chain verification failed: {exc}"
 
     try:
-        pub_key = cert.public_key()
         pub_key.verify(sig_bytes, raw_body, padding.PKCS1v15(), hash_alg)
     except InvalidSignature:
         return False, "Alexa request signature verification failed."

@@ -249,15 +249,7 @@ class OmniVoiceAdapter(VoiceProvider):
         for idx, seg in enumerate(planned_chunks):
             if cancel_event is not None and cancel_event.is_set():
                 raise InvalidInputError("Streaming synthesis cancelled.")
-            if profile_manager is not None and profile_id:
-                try:
-                    live_meta = profile_manager.get_profile(profile_id)
-                except ValueError as exc:
-                    self.invalidate_prompt(profile_id)
-                    raise ConsentRevokedError(f"Voice profile {profile_id} no longer exists.") from exc
-                if not VoiceProfileManager.is_authorized(live_meta):
-                    self.invalidate_prompt(profile_id)
-                    raise ConsentRevokedError(f"Voice profile {profile_id} consent has been revoked.")
+            self._authorize_profile_record(voice_profile, profile_manager=profile_manager)
 
             model_loaded = self.model is not None
             if not self.resource_monitor.is_gpu_available(model_loaded=model_loaded):
@@ -344,18 +336,12 @@ class OmniVoiceAdapter(VoiceProvider):
             raise InvalidInputError("Reference audio not provided in voice profile")
         return ref_audio
 
-    def _run_inference(
+    def _authorize_profile_record(
         self,
-        text: str,
         voice_profile: Dict[str, Any],
         profile_manager: Optional[VoiceProfileManager] = None,
-        language: Optional[str] = None,
-        speed: Optional[float] = None,
-        instruct: Optional[str] = None,
-        ref_audio_override: Optional[Any] = None,
-        cache_tag: Optional[str] = None,
-    ) -> bytes:
-        """Run actual inference on OmniVoice model."""
+    ) -> None:
+        """Fail closed on revoked profiles or unverified/malformed third-party spoken consent."""
         if not VoiceProfileManager.is_authorized(voice_profile):
             raise ConsentRevokedError("Voice profile authorization failed.")
         if voice_profile.get("status") == "revoked" or voice_profile.get("consent_status") == "revoked":
@@ -371,8 +357,30 @@ class OmniVoiceAdapter(VoiceProvider):
             if not VoiceProfileManager.is_authorized(live_meta):
                 self.invalidate_prompt(profile_id)
                 raise ConsentRevokedError("Voice profile authorization failed or has been revoked.")
-            if live_meta.get("third_party") and live_meta.get("spoken_consent_verified") is False:
-                raise ConsentRevokedError("Third-party voice profile consent verification revoked.")
+            if not VoiceProfileManager.is_third_party_consent_satisfied(live_meta):
+                self.invalidate_prompt(profile_id)
+                raise ConsentRevokedError(
+                    "Third-party voice profile requires strict spoken_consent_verified=True."
+                )
+        elif not VoiceProfileManager.is_third_party_consent_satisfied(voice_profile):
+            raise ConsentRevokedError(
+                "Third-party voice profile requires strict spoken_consent_verified=True."
+            )
+
+    def _run_inference(
+        self,
+        text: str,
+        voice_profile: Dict[str, Any],
+        profile_manager: Optional[VoiceProfileManager] = None,
+        language: Optional[str] = None,
+        speed: Optional[float] = None,
+        instruct: Optional[str] = None,
+        ref_audio_override: Optional[Any] = None,
+        cache_tag: Optional[str] = None,
+    ) -> bytes:
+        """Run actual inference on OmniVoice model."""
+        self._authorize_profile_record(voice_profile, profile_manager=profile_manager)
+        profile_id = voice_profile.get("profile_id")
 
         if profile_id:
             cache_key: Optional[Tuple[Any, ...]] = (

@@ -145,6 +145,11 @@ def collect_doctor_report() -> Dict[str, Any]:
 
 def _cmd_serve(args: argparse.Namespace) -> int:
     import uvicorn
+    from api.security import validate_single_worker_config
+
+    if args.workers is not None and int(args.workers) < 1:
+        raise ValueError("--workers must be >= 1")
+    validate_single_worker_config(args.workers)
 
     if args.preload:
         os.environ["VOXORA_PRELOAD_MODEL"] = "1"
@@ -551,7 +556,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_serve.add_argument("--port", type=int, default=int(os.getenv("VOXORA_PORT", "8000")))
     p_serve.add_argument("--reload", action="store_true")
     p_serve.add_argument("--preload", action="store_true", help="Preload OmniVoice model on startup")
-    p_serve.add_argument("--workers", type=int, default=1)
+    p_serve.add_argument(
+        "--workers",
+        type=int,
+        default=1,
+        help="Worker process count (must remain 1 in VOXORA_ENV=production due to process-local security/GPU state)",
+    )
     p_serve.set_defaults(func=_cmd_serve)
 
     # keygen

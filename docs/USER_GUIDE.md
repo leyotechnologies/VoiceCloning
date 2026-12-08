@@ -138,3 +138,12 @@ async def main():
    ```
    The image is built on `python:3.11-slim` with `libsndfile1` and `ffmpeg`, runs as the non-root `voxora` user, mounts `./storage:/app/storage` and `./models:/app/models`, and runs a `HEALTHCHECK` against `http://127.0.0.1:8000/health`.
 3. For NVIDIA GPU containers, pass `VOXORA_DOCKER_REQS=requirements.txt` and `VOXORA_DOCKER_PIP_INDEX=https://download.pytorch.org/whl/cu128` and uncomment the `deploy.resources.reservations.devices` NVIDIA block in `docker-compose.yml`.
+
+---
+
+## 7. Production Deployment & Security Notes
+
+- **Single-Worker Architecture Required (`workers=1`):** Rate limiters (`SlidingWindowRateLimiter`), WebSocket tickets (`WsTicketStore`), spoken consent anti-replay challenges (`ConsentChallengeStore`), and the single-GPU slot lock (`GpuInferenceCoordinator`) currently reside in process-local memory. Running multiple workers (`--workers > 1`, `WEB_CONCURRENCY > 1`, `VOXORA_WORKERS > 1`, or `UVICORN_WORKERS > 1`) is blocked when `VOXORA_ENV=production`.
+- **WebSocket `Origin` Policy:** `/ws/synthesize` checks the HTTP `Origin` header before `websocket.accept()`. Browser `Origin` headers must match `VOXORA_CORS_ORIGINS` (or match the exact same scheme + `Host` when `VOXORA_CORS_ORIGINS` is unset). Non-browser SDK/CLI clients that omit `Origin` remain permitted when ticket/header auth succeeds unless `VOXORA_WS_REQUIRE_ORIGIN=1` is set.
+- **Reverse Proxies & Twilio Webhooks:** Behind a TLS-terminating reverse proxy, configure `VOXORA_PUBLIC_BASE_URL` (e.g. `https://voice.example.com`) so Twilio signature verification validates against the external URL. Untrusted `X-Forwarded-*` headers are ignored unless `request.client.host` matches `VOXORA_TRUSTED_PROXIES`. Set `VOXORA_TWILIO_OWNER_ID` (or pass `X-API-Key`) to bind `/voice/twilio/audio` synthesis to a valid profile owner.
+- **Alexa X.509 Certificate Verification:** Alexa Skill webhooks validate certificate chains against trusted CA roots (using `certifi`/system CA store, or `VOXORA_ALEXA_CA_BUNDLE` / `VOXORA_ALEXA_CA_PEM` in isolated tests), enforce RSA >= 2048-bit keys, `echo-api.amazon.com` SAN, no HTTP redirects, private-IP SSRF blocking, and bounded cache TTL.

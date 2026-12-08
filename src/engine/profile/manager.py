@@ -270,6 +270,7 @@ class VoiceProfileManager:
         self.storage.load_master_key()
 
         consent_record = self._validate_consent(consent)
+        is_third_party = consent_record["subject_type"] == "third_party"
         canonical_wav, mono, sample_rate, duration_s, audio_qc = self._load_and_validate_audio(
             audio_bytes_or_path
         )
@@ -292,7 +293,8 @@ class VoiceProfileManager:
             "consent_status": self.CONSENT_STATUS_ACTIVE,
             "consent_id": consent_record["consent_id"],
             "subject_type": consent_record["subject_type"],
-            "third_party": consent_record["subject_type"] == "third_party",
+            "third_party": is_third_party,
+            "spoken_consent_verified": False if is_third_party else None,
             "reference_audio_hash": audio_sha256,
             "embedding_dim": int(embedding_vec.shape[0]),
             "sample_rate": sample_rate,
@@ -330,6 +332,20 @@ class VoiceProfileManager:
         if consent is None:
             raise ValueError(f"Consent record not found: {profile_id}")
         return consent
+
+    @staticmethod
+    def is_third_party_consent_satisfied(voice_profile: Optional[Dict[str, Any]]) -> bool:
+        """Require strict boolean spoken_consent_verified is True for third-party profiles."""
+        if not voice_profile:
+            return False
+        is_third_party = (
+            bool(voice_profile.get("third_party"))
+            or str(voice_profile.get("subject_type") or "").strip().lower() == "third_party"
+        )
+        if not is_third_party:
+            return True
+        verified = voice_profile.get("spoken_consent_verified")
+        return type(verified) is bool and verified is True
 
     @staticmethod
     def is_authorized(voice_profile: Optional[Dict[str, Any]]) -> bool:

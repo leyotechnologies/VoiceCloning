@@ -14,6 +14,7 @@ import secrets
 import threading
 import time
 from typing import Any, Callable, Deque, Dict, Iterator, List, Optional, Tuple, TypeVar
+from urllib.parse import urlsplit
 import uuid
 
 import anyio
@@ -128,8 +129,57 @@ def is_production_env() -> bool:
     return os.getenv("VOXORA_ENV", "").strip().lower() in ("production", "prod")
 
 
-def validate_production_config() -> None:
+def get_configured_worker_count(explicit_workers: Optional[int] = None) -> int:
+    """Return effective worker process count from explicit CLI flag or standard env vars."""
+    candidates: List[Tuple[str, Any]] = [
+        ("workers", explicit_workers),
+        ("VOXORA_WORKERS", os.getenv("VOXORA_WORKERS")),
+        ("WEB_CONCURRENCY", os.getenv("WEB_CONCURRENCY")),
+        ("UVICORN_WORKERS", os.getenv("UVICORN_WORKERS")),
+    ]
+    workers = 1
+    for name, raw in candidates:
+        if raw is None:
+            continue
+        text = str(raw).strip()
+        if not text:
+            continue
+        try:
+            parsed = int(text)
+        except ValueError as exc:
+            if is_production_env():
+                raise RuntimeError(
+                    f"Production startup blocked: invalid worker count {name}={text!r}."
+                ) from exc
+            logger.warning("Ignoring non-integer worker count %s=%r.", name, text)
+            continue
+        if parsed < 1:
+            if is_production_env():
+                raise RuntimeError(
+                    f"Production startup blocked: {name} must be >= 1 (got {parsed})."
+                )
+            continue
+        workers = max(workers, parsed)
+    return workers
+
+
+def validate_single_worker_config(explicit_workers: Optional[int] = None) -> int:
+    """Enforce single-worker execution in production where in-memory security stores are process-local."""
+    workers = get_configured_worker_count(explicit_workers)
+    if workers > 1:
+        msg = (
+            f"Multi-worker mode (workers={workers}) is unsupported because rate limits, "
+            "WebSocket tickets, consent challenges, and the GPU slot coordinator are process-local."
+        )
+        if is_production_env():
+            raise RuntimeError(f"Production startup blocked: {msg} Set workers=1.")
+        logger.warning("%s Continuing in non-production mode only.", msg)
+    return workers
+
+
+def validate_production_config(workers: Optional[int] = None) -> None:
     """Fail-closed startup guard for VOXORA_ENV=production."""
+    validate_single_worker_config(workers)
     if not is_production_env():
         return
     try:
@@ -501,6 +551,11 @@ class GpuInferenceCoordinator:
             self._busy = False
             self._cond.notify_all()
 
+    def notify_waiters(self) -> None:
+        """Wake waiting worker threads immediately (e.g., on request cancellation)."""
+        with self._cond:
+            self._cond.notify_all()
+
     @contextmanager
     def slot(
         self,
@@ -533,13 +588,29 @@ class GpuInferenceCoordinator:
         cancel_event: Optional[threading.Event] = None,
         **kwargs: Any,
     ) -> _T:
-        """Run a blocking GPU callable off the event loop under the bounded GPU slot."""
+        """Run a blocking GPU callable off the event loop under the bounded GPU slot.
+
+        On async cancellation, sets ``cancel_event`` and wakes waiting slot threads
+        immediately rather than blocking for the full GPU lock timeout, while keeping
+        ``slot()`` release ownership scoped to execution.
+        """
+        effective_cancel = cancel_event if cancel_event is not None else threading.Event()
 
         def _worker() -> _T:
-            with self.slot(timeout=timeout, cancel_event=cancel_event):
+            with self.slot(timeout=timeout, cancel_event=effective_cancel):
+                if effective_cancel.is_set():
+                    raise InvalidInputError("Request cancelled before inference started.")
                 return fn(*args, **kwargs)
 
-        return await anyio.to_thread.run_sync(_worker)
+        try:
+            return await anyio.to_thread.run_sync(
+                _worker,
+                abandon_on_cancel=True,
+            )
+        except BaseException:
+            effective_cancel.set()
+            self.notify_waiters()
+            raise
 
 
 class MetricsRegistry:
@@ -659,12 +730,86 @@ def authenticate_request(request: Request) -> Optional[str]:
     return _authenticate_credentials(headers=request.headers, client_host=client_host)
 
 
+def _normalize_origin(origin: str) -> Optional[str]:
+    """Normalize an HTTP(S) Origin header to scheme://host[:port], or None if invalid."""
+    raw = (origin or "").strip()
+    if not raw or raw.lower() == "null":
+        return None
+    try:
+        parsed = urlsplit(raw)
+    except ValueError:
+        return None
+    scheme = (parsed.scheme or "").lower()
+    if scheme not in ("http", "https") or not parsed.netloc:
+        return None
+    if parsed.path not in ("", "/") or parsed.query or parsed.fragment or parsed.username or parsed.password:
+        return None
+    host = (parsed.hostname or "").lower()
+    if not host:
+        return None
+    try:
+        port = parsed.port
+    except ValueError:
+        return None
+    if port is not None and not ((scheme == "http" and port == 80) or (scheme == "https" and port == 443)):
+        netloc = f"[{host}]:{port}" if ":" in host else f"{host}:{port}"
+    else:
+        netloc = f"[{host}]" if ":" in host else host
+    return f"{scheme}://{netloc}"
+
+
+def validate_websocket_origin(websocket: WebSocket) -> Tuple[bool, int, str]:
+    """Validate WebSocket HTTP Origin header against VOXORA_CORS_ORIGINS before accept().
+
+    Policy:
+    - When Origin is present: compare against normalized VOXORA_CORS_ORIGINS. If
+      VOXORA_CORS_ORIGINS is empty, only exact same-origin (matching scheme and Host)
+      is permitted; cross-origin browser requests and 'null' origins are rejected (4403).
+    - When Origin is omitted (non-browser clients such as SDK/CLI tools): allowed by
+      default while still requiring WebSocket authentication when enabled. Set
+      VOXORA_WS_REQUIRE_ORIGIN=1 to reject connections without an Origin header (4403).
+    """
+    raw_origin = websocket.headers.get("origin")
+    if raw_origin is None or not raw_origin.strip():
+        require_origin = os.getenv("VOXORA_WS_REQUIRE_ORIGIN", "").strip().lower() in ("1", "true", "yes")
+        if require_origin:
+            return False, 4403, "WebSocket Origin header is required."
+        return True, 1000, "ok"
+
+    normalized_origin = _normalize_origin(raw_origin)
+    if normalized_origin is None:
+        return False, 4403, "WebSocket Origin header is invalid or disallowed."
+
+    configured = parse_cors_origins_env()
+    if configured:
+        if "*" in configured:
+            return True, 1000, "ok"
+        normalized_allowlist = {_normalize_origin(item) for item in configured}
+        normalized_allowlist.discard(None)
+        if normalized_origin in normalized_allowlist:
+            return True, 1000, "ok"
+        return False, 4403, "WebSocket Origin is not in VOXORA_CORS_ORIGINS."
+
+    host_header = (websocket.headers.get("host") or "").strip().lower()
+    ws_scheme = (getattr(websocket.url, "scheme", None) or "ws").lower()
+    expected_scheme = "https" if ws_scheme == "wss" else "http"
+    if host_header:
+        same_origin = _normalize_origin(f"{expected_scheme}://{host_header}")
+        if same_origin is not None and normalized_origin == same_origin:
+            return True, 1000, "ok"
+    return False, 4403, "Cross-origin WebSocket connection rejected (VOXORA_CORS_ORIGINS not configured)."
+
+
 def authenticate_websocket_upgrade(
     websocket: WebSocket,
     *,
     expected_operation: str = "/ws/synthesize",
 ) -> Tuple[bool, Optional[str], int, str]:
-    """Authenticate WebSocket BEFORE accept(): forbids query ?api_key=, enforces short-lived WS tickets."""
+    """Validate Origin and authenticate WebSocket BEFORE accept(); enforces short-lived WS tickets."""
+    origin_ok, origin_code, origin_reason = validate_websocket_origin(websocket)
+    if not origin_ok:
+        return False, None, origin_code, origin_reason
+
     if "api_key" in websocket.query_params:
         return False, None, 4401, "Query-string api_key authentication is disabled; request a /ws/ticket."
 

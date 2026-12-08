@@ -35,11 +35,21 @@ import soundfile as sf
 from starlette.websockets import WebSocketDisconnect
 
 from api import app as app_module
-from api.integrations import compute_twilio_signature
-from api.security import gpu_coordinator, rate_limiter, ws_ticket_store
+from api.integrations import (
+    _ALEXA_CERT_CACHE,
+    _ALEXA_CERT_CACHE_MAX_ENTRIES,
+    clear_alexa_cert_cache,
+    compute_twilio_signature,
+    fetch_alexa_signing_cert_pem,
+    reconstruct_external_url,
+    verify_alexa_request,
+)
+from api.security import gpu_coordinator, rate_limiter, validate_production_config, ws_ticket_store
 from api.ui import DASHBOARD_HTML
+from engine.exceptions.errors import ConsentRevokedError, ResourceExhaustedError
 from engine.profile.manager import VoiceProfileManager
 from engine.provider.omnivoice import OmniVoiceAdapter
+from voxora_client import VoxoraClient, VoxoraClientError
 
 
 def _make_clean_wav(duration_s: float = 5.5, sr: int = 16000, amp: float = 0.25, freq: float = 220.0) -> bytes:
@@ -82,6 +92,70 @@ def _generate_alexa_test_cert_and_key(*, san_host: str = "echo-api.amazon.com", 
     )
     pem_str = cert.public_bytes(serialization.Encoding.PEM).decode("ascii")
     return key, pem_str
+
+
+def _generate_alexa_pki_chain(
+    *,
+    san_host: str = "echo-api.amazon.com",
+    valid_offset_days: int = 0,
+    include_intermediate: bool = True,
+):
+    now = datetime.now(timezone.utc)
+    leaf_now = now + timedelta(days=valid_offset_days)
+
+    ca_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    ca_name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "VOXORA Test Root CA")])
+    ca_cert = (
+        x509.CertificateBuilder()
+        .subject_name(ca_name)
+        .issuer_name(ca_name)
+        .public_key(ca_key.public_key())
+        .serial_number(x509.random_serial_number())
+        .not_valid_before(now - timedelta(days=365))
+        .not_valid_after(now + timedelta(days=365))
+        .add_extension(x509.BasicConstraints(ca=True, path_length=1), critical=True)
+        .sign(ca_key, hashes.SHA256())
+    )
+    ca_pem = ca_cert.public_bytes(serialization.Encoding.PEM).decode("ascii")
+
+    chain_certs = []
+    signing_key = ca_key
+    signing_name = ca_name
+    if include_intermediate:
+        int_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+        int_name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "VOXORA Test Alexa Intermediate")])
+        int_cert = (
+            x509.CertificateBuilder()
+            .subject_name(int_name)
+            .issuer_name(ca_name)
+            .public_key(int_key.public_key())
+            .serial_number(x509.random_serial_number())
+            .not_valid_before(now - timedelta(days=60))
+            .not_valid_after(now + timedelta(days=180))
+            .add_extension(x509.BasicConstraints(ca=True, path_length=0), critical=True)
+            .sign(ca_key, hashes.SHA256())
+        )
+        chain_certs.append(int_cert)
+        signing_key = int_key
+        signing_name = int_name
+
+    leaf_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    leaf_name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, san_host)])
+    leaf_cert = (
+        x509.CertificateBuilder()
+        .subject_name(leaf_name)
+        .issuer_name(signing_name)
+        .public_key(leaf_key.public_key())
+        .serial_number(x509.random_serial_number())
+        .not_valid_before(leaf_now - timedelta(days=1))
+        .not_valid_after(leaf_now + timedelta(days=30))
+        .add_extension(x509.BasicConstraints(ca=False, path_length=None), critical=True)
+        .add_extension(x509.SubjectAlternativeName([x509.DNSName(san_host)]), critical=False)
+        .sign(signing_key, hashes.SHA256())
+    )
+    bundle_certs = [leaf_cert, *chain_certs]
+    chain_pem = "\n".join(c.public_bytes(serialization.Encoding.PEM).decode("ascii") for c in bundle_certs)
+    return ca_pem, leaf_key, chain_pem
 
 
 class TestWS11P0Security(unittest.TestCase):
@@ -367,7 +441,7 @@ class TestWS11P0Security(unittest.TestCase):
             self.assertEqual(r_ok.status_code, 200)
             self.assertIn("<Play>", r_ok.text)
 
-            # Signed Twilio audio request succeeds even without X-API-Key when signed by Twilio
+            # Signed Twilio audio request requires consistent owner auth & succeeds when Alice authenticates
             pid = self._register_profile(headers={"X-API-Key": "k_alice"})
             aud_url = "http://testserver/voice/twilio/audio"
             aud_body = json.dumps({"text": "Twilio check", "voice_profile_id": pid}).encode("utf-8")
@@ -375,20 +449,20 @@ class TestWS11P0Security(unittest.TestCase):
             r_aud_bad = self.client.post(
                 "/voice/twilio/audio",
                 content=aud_body,
-                headers={"Content-Type": "application/json", "X-Twilio-Signature": "bad"},
+                headers={"Content-Type": "application/json", "X-Twilio-Signature": "bad", "X-API-Key": "k_alice"},
             )
             self.assertEqual(r_aud_bad.status_code, 403)
             r_aud_ok = self.client.post(
                 "/voice/twilio/audio",
                 content=aud_body,
-                headers={"Content-Type": "application/json", "X-Twilio-Signature": aud_sig},
+                headers={"Content-Type": "application/json", "X-Twilio-Signature": aud_sig, "X-API-Key": "k_alice"},
             )
             self.assertEqual(r_aud_ok.status_code, 200)
             self.assertEqual(r_aud_ok.headers.get("content-type"), "audio/basic")
 
-        # 2. Alexa: cryptographic RSA signature + cert URL + SAN + timestamp anti-replay + skill ID
-        priv_key, cert_pem = _generate_alexa_test_cert_and_key(san_host="echo-api.amazon.com")
-        wrong_san_key, wrong_san_pem = _generate_alexa_test_cert_and_key(san_host="evil.example.com")
+        # 2. Alexa: cryptographic RSA signature + CA chain + cert URL + SAN + timestamp anti-replay + skill ID
+        ca_pem, priv_key, cert_pem = _generate_alexa_pki_chain(san_host="echo-api.amazon.com")
+        wrong_ca_pem, wrong_san_key, wrong_san_pem = _generate_alexa_pki_chain(san_host="evil.example.com")
         now_ts = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         stale_ts = (datetime.now(timezone.utc) - timedelta(seconds=300)).strftime("%Y-%m-%dT%H:%M:%SZ")
 
@@ -410,6 +484,7 @@ class TestWS11P0Security(unittest.TestCase):
             {
                 "VOXORA_ALEXA_SKILL_ID": "amzn1.ask.skill.voxora",
                 "VOXORA_ALEXA_CERT_PEM": cert_pem,
+                "VOXORA_ALEXA_CA_PEM": ca_pem,
                 "VOXORA_API_KEYS": "alice:k_alice",
             },
         ):
@@ -496,6 +571,7 @@ class TestWS11P0Security(unittest.TestCase):
             {
                 "VOXORA_ALEXA_VERIFY": "1",
                 "VOXORA_ALEXA_CERT_PEM": wrong_san_pem,
+                "VOXORA_ALEXA_CA_PEM": wrong_ca_pem,
             },
         ):
             r_bad_san = self.client.post(
@@ -942,6 +1018,476 @@ class TestWS11P0Security(unittest.TestCase):
         with self.assertRaises(ConsentRevokedError):
             adapter._run_inference("Hello", meta, profile_manager=self.mgr)
         adapter.model.generate.assert_not_called()
+
+    # ------------------------------------------------------------------
+    # WS11.2 Pre-Merge Security Remediations
+    # ------------------------------------------------------------------
+
+    def test_ws11_2_immediate_async_cancellation_with_default_30s_timeout(self) -> None:
+        holder_entered = threading.Event()
+        holder_release = threading.Event()
+        cancelled_ran = threading.Event()
+
+        def _hold_gpu() -> str:
+            holder_entered.set()
+            holder_release.wait(timeout=5.0)
+            return "holder_done"
+
+        def _queued_fn() -> str:
+            cancelled_ran.set()
+            return "should_never_run"
+
+        async def _scenario() -> tuple[float, bool, bool, str, str]:
+            # Explicitly clear timeout override to prove default 30s timeout cancels immediately
+            hold_task = asyncio.create_task(gpu_coordinator.run(_hold_gpu))
+            for _ in range(200):
+                if holder_entered.is_set():
+                    break
+                await asyncio.sleep(0.005)
+            self.assertTrue(holder_entered.is_set())
+
+            cancel_ev = threading.Event()
+            wait_task = asyncio.create_task(gpu_coordinator.run(_queued_fn, cancel_event=cancel_ev))
+            await asyncio.sleep(0.05)
+
+            t_cancel_start = time.perf_counter()
+            wait_task.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await asyncio.wait_for(wait_task, timeout=2.0)
+            cancel_elapsed = time.perf_counter() - t_cancel_start
+
+            await asyncio.sleep(0.05)
+            holder_release.set()
+            hold_res = await hold_task
+            after_res = await gpu_coordinator.run(lambda: "subsequent_ok")
+            return cancel_elapsed, cancel_ev.is_set(), cancelled_ran.is_set(), hold_res, after_res
+
+        with patch.dict(os.environ, {"VOXORA_GPU_LOCK_TIMEOUT_S": "30"}):
+            elapsed, is_set, ran_cancelled, hold_res, after_res = asyncio.run(_scenario())
+
+        self.assertLess(elapsed, 1.0, f"Queued async task took {elapsed:.2f}s to cancel under 30s timeout.")
+        self.assertTrue(is_set)
+        self.assertFalse(ran_cancelled)
+        self.assertEqual(hold_res, "holder_done")
+        self.assertEqual(after_res, "subsequent_ok")
+        self.assertFalse(gpu_coordinator.is_busy())
+
+        # Non-cancelled request still respects finite timeout cleanly
+        holder_entered.clear()
+        holder_release.clear()
+
+        async def _timeout_scenario() -> str:
+            hold_task = asyncio.create_task(gpu_coordinator.run(_hold_gpu))
+            while not holder_entered.is_set():
+                await asyncio.sleep(0.005)
+            try:
+                with self.assertRaises(ResourceExhaustedError):
+                    await gpu_coordinator.run(_queued_fn, timeout=0.05)
+            finally:
+                holder_release.set()
+            return await hold_task
+
+        self.assertEqual(asyncio.run(_timeout_scenario()), "holder_done")
+        self.assertFalse(gpu_coordinator.is_busy())
+
+    def test_ws11_2_third_party_consent_closed_across_adapter_sdk_and_http(self) -> None:
+        with patch.dict(os.environ, {"VOXORA_API_KEYS": "alice:k_alice"}):
+            tp_meta = self.mgr.register_profile(
+                audio_bytes_or_path=_make_clean_wav(),
+                name="Third Party Unverified",
+                owner_id="alice",
+                consent={"subject_type": "third_party", "statement_version": "v1", "scope": ["tts_synthesis"], "granted": True},
+                metadata={"spoken_consent_verified": True},  # registration must ignore forged override
+            )
+            tp_pid = tp_meta["profile_id"]
+            self.assertIs(tp_meta["spoken_consent_verified"], False)
+
+            adapter = OmniVoiceAdapter()
+            adapter.model = MagicMock()
+            adapter.resource_monitor.is_gpu_available = MagicMock(return_value=True)
+
+            # Direct adapter calls (with manager, without manager, missing/malformed field) ALL fail closed
+            with self.assertRaises(ConsentRevokedError):
+                adapter.synthesize("Test", tp_meta, {}, profile_manager=self.mgr)
+            with self.assertRaises(ConsentRevokedError):
+                list(adapter.synthesize_stream("Test.", tp_meta, profile_manager=self.mgr))
+            with self.assertRaises(ConsentRevokedError):
+                adapter.synthesize_long("Test.", tp_meta, profile_manager=self.mgr)
+
+            for bad_val in (None, False, "true", 1, "yes"):
+                forged_dict = dict(tp_meta)
+                if bad_val is None:
+                    forged_dict.pop("spoken_consent_verified", None)
+                else:
+                    forged_dict["spoken_consent_verified"] = bad_val
+                with self.assertRaises(ConsentRevokedError):
+                    adapter._run_inference("Direct forged", forged_dict, profile_manager=None)
+            adapter.model.generate.assert_not_called()
+
+            # HTTP and Python SDK reject unverified third-party profile with 403
+            r_http = self.client.post(
+                "/synthesize",
+                json={"text": "Denied HTTP", "voice_profile_id": tp_pid},
+                headers={"X-API-Key": "k_alice"},
+            )
+            self.assertEqual(r_http.status_code, 403)
+            with VoxoraClient(client=self.client, api_key="k_alice") as sdk:
+                with self.assertRaises(VoxoraClientError):
+                    sdk.synthesize("Denied SDK", tp_pid)
+
+            # Owner self-profile without spoken_consent_verified still succeeds directly & via HTTP
+            self_meta = self.mgr.register_profile(
+                audio_bytes_or_path=_make_clean_wav(),
+                name="Owner Self",
+                owner_id="alice",
+                consent={"subject_type": "self", "statement_version": "v1", "scope": ["tts_synthesis"], "granted": True},
+            )
+            sine_audio = 0.2 * np.sin(np.linspace(0, 2 * np.pi * 220 * 0.2, 4800, dtype=np.float32))
+            adapter.model.generate.return_value = [sine_audio]
+            out_self = adapter.synthesize("Owner OK", self_meta, {}, profile_manager=self.mgr)
+            self.assertTrue(len(out_self) > 44)
+
+            # Completing spoken verification enables third-party across direct adapter, SDK, and HTTP
+            self.mgr.record_spoken_consent_verification(
+                tp_pid, challenge_id="ch-ws11-2", speaker_similarity=0.92, cer=0.05
+            )
+            verified_meta = self.mgr.get_profile(tp_pid)
+            self.assertIs(verified_meta["spoken_consent_verified"], True)
+            out_tp = adapter.synthesize("Verified OK", verified_meta, {}, profile_manager=self.mgr)
+            self.assertTrue(len(out_tp) > 44)
+            with VoxoraClient(client=self.client, api_key="k_alice") as sdk:
+                res = sdk.synthesize("Verified SDK", tp_pid)
+                self.assertTrue(len(res.audio_bytes) > 44)
+
+    def test_ws11_2_alexa_certificate_chain_ssrf_and_cache_hardening(self) -> None:
+        ca_pem, priv_key, chain_pem = _generate_alexa_pki_chain(
+            san_host="echo-api.amazon.com", include_intermediate=True
+        )
+        now_ts = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        body = json.dumps({"request": {"type": "LaunchRequest", "timestamp": now_ts}}).encode("utf-8")
+        sig_b64 = base64.b64encode(priv_key.sign(body, padding.PKCS1v15(), hashes.SHA256())).decode("ascii")
+        cert_url = "https://s3.amazonaws.com/echo.api/cert-chain.pem"
+        hdrs = {"SignatureCertChainUrl": cert_url, "Signature-256": sig_b64}
+
+        # Valid CA -> intermediate -> leaf chain passes
+        ok, msg = verify_alexa_request(
+            raw_body=body,
+            payload=json.loads(body),
+            headers=hdrs,
+            cert_fetcher=lambda _: chain_pem.encode("utf-8"),
+            ca_bundle_pem=ca_pem.encode("utf-8"),
+        )
+        self.assertTrue(ok, msg)
+
+        # Self-signed or untrusted CA fails closed (not merely checking leaf SAN/signature)
+        self_key, self_pem = _generate_alexa_test_cert_and_key(san_host="echo-api.amazon.com")
+        self_sig = base64.b64encode(self_key.sign(body, padding.PKCS1v15(), hashes.SHA256())).decode("ascii")
+        ok_untrusted, _ = verify_alexa_request(
+            raw_body=body,
+            payload=json.loads(body),
+            headers={"SignatureCertChainUrl": cert_url, "Signature-256": self_sig},
+            cert_fetcher=lambda _: self_pem.encode("utf-8"),
+            ca_bundle_pem=ca_pem.encode("utf-8"),
+        )
+        self.assertFalse(ok_untrusted)
+
+        # Expired certificate fails
+        exp_ca, exp_key, exp_chain = _generate_alexa_pki_chain(san_host="echo-api.amazon.com", valid_offset_days=-45)
+        exp_sig = base64.b64encode(exp_key.sign(body, padding.PKCS1v15(), hashes.SHA256())).decode("ascii")
+        ok_exp, _ = verify_alexa_request(
+            raw_body=body,
+            payload=json.loads(body),
+            headers={"SignatureCertChainUrl": cert_url, "Signature-256": exp_sig},
+            cert_fetcher=lambda _: exp_chain.encode("utf-8"),
+            ca_bundle_pem=exp_ca.encode("utf-8"),
+        )
+        self.assertFalse(ok_exp)
+
+        # Disallowed URLs (userinfo bypass, traversal, backslash, wrong host/scheme)
+        for bad_url in (
+            "http://s3.amazonaws.com/echo.api/c.pem",
+            "https://s3.amazonaws.com@evil.com/echo.api/c.pem",
+            "https://user@s3.amazonaws.com/echo.api/c.pem",
+            "https://s3.amazonaws.com/echo.api/../other/c.pem",
+            "https://s3.amazonaws.com\\echo.api\\c.pem",
+        ):
+            ok_bad_url, _ = verify_alexa_request(
+                raw_body=body,
+                payload=json.loads(body),
+                headers={"SignatureCertChainUrl": bad_url, "Signature-256": sig_b64},
+                cert_fetcher=lambda _: chain_pem.encode("utf-8"),
+                ca_bundle_pem=ca_pem.encode("utf-8"),
+            )
+            self.assertFalse(ok_bad_url, f"Expected URL rejection for {bad_url}")
+
+        # Oversized cert bundle fails
+        ok_big, _ = verify_alexa_request(
+            raw_body=body,
+            payload=json.loads(body),
+            headers=hdrs,
+            cert_fetcher=lambda _: b"A" * 300000,
+            ca_bundle_pem=ca_pem.encode("utf-8"),
+        )
+        self.assertFalse(ok_big)
+
+        # SSRF private IP check & HTTP redirect blocking & bounded cache eviction + TTL
+        clear_alexa_cert_cache()
+        with patch("api.integrations.socket.getaddrinfo", return_value=[(2, 1, 6, "", ("169.254.169.254", 443))]):
+            with self.assertRaises(ValueError):
+                fetch_alexa_signing_cert_pem("https://s3.amazonaws.com/echo.api/ssrf.pem")
+
+        class _FakeResp:
+            def __init__(self, status_code: int, body_chunks: list[bytes], headers: dict[str, str] | None = None):
+                self.status_code = status_code
+                self._chunks = body_chunks
+                self.headers = headers or {}
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+            def raise_for_status(self):
+                if self.status_code >= 400:
+                    raise RuntimeError(f"HTTP {self.status_code}")
+
+            def iter_bytes(self):
+                yield from self._chunks
+
+        class _FakeClient:
+            def __init__(self, resp_factory):
+                self._rf = resp_factory
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+            def stream(self, method: str, url: str):
+                return self._rf(url)
+
+        public_dns = [(2, 1, 6, "", ("52.216.1.10", 443))]
+        with patch("api.integrations.socket.getaddrinfo", return_value=public_dns):
+            # Redirect rejected
+            with patch("api.integrations.httpx.Client", return_value=_FakeClient(lambda _: _FakeResp(302, []))):
+                with self.assertRaises(ValueError):
+                    fetch_alexa_signing_cert_pem("https://s3.amazonaws.com/echo.api/redirect.pem")
+            # Streaming oversized body rejected
+            with patch(
+                "api.integrations.httpx.Client",
+                return_value=_FakeClient(lambda _: _FakeResp(200, [b"X" * 1024])),
+            ):
+                with self.assertRaises(ValueError):
+                    fetch_alexa_signing_cert_pem("https://s3.amazonaws.com/echo.api/oversize.pem", max_bytes=512)
+            # Bounded cache evicts oldest past limit and expires past TTL
+            fetch_count = {"n": 0}
+
+            def _ok_resp(u: str) -> _FakeResp:
+                fetch_count["n"] += 1
+                return _FakeResp(200, [chain_pem.encode("utf-8")])
+
+            with patch("api.integrations.httpx.Client", side_effect=lambda **kw: _FakeClient(_ok_resp)):
+                for i in range(_ALEXA_CERT_CACHE_MAX_ENTRIES + 5):
+                    fetch_alexa_signing_cert_pem(f"https://s3.amazonaws.com/echo.api/c{i}.pem", ttl_s=60.0)
+                self.assertLessEqual(len(_ALEXA_CERT_CACHE), _ALEXA_CERT_CACHE_MAX_ENTRIES)
+                # Expired entry re-fetches cleanly
+                clear_alexa_cert_cache()
+                before = fetch_count["n"]
+                fetch_alexa_signing_cert_pem("https://s3.amazonaws.com/echo.api/ttl.pem", ttl_s=0.05)
+                fetch_alexa_signing_cert_pem("https://s3.amazonaws.com/echo.api/ttl.pem", ttl_s=0.05)
+                self.assertEqual(fetch_count["n"], before + 1)
+                time.sleep(0.08)
+                fetch_alexa_signing_cert_pem("https://s3.amazonaws.com/echo.api/ttl.pem", ttl_s=60.0)
+                self.assertEqual(fetch_count["n"], before + 2)
+
+    def test_ws11_2_twilio_reverse_proxy_url_and_ownership_quarantine(self) -> None:
+        token = "twilio_proxy_secret_321"
+        keys_env = {"VOXORA_TWILIO_AUTH_TOKEN": token, "VOXORA_API_KEYS": "alice:k_alice,bob:k_bob"}
+        with patch.dict(os.environ, {"VOXORA_API_KEYS": "alice:k_alice,bob:k_bob"}):
+            alice_pid = self._register_profile(headers={"X-API-Key": "k_alice"})
+
+        # Create unowned legacy profile manually
+        legacy_meta = self.mgr.register_profile(
+            audio_bytes_or_path=_make_clean_wav(),
+            name="Twilio Legacy Unowned",
+            consent={"subject_type": "self", "statement_version": "v1", "scope": ["tts_synthesis"], "granted": True},
+        )
+        legacy_pid = legacy_meta["profile_id"]
+
+        # 1. VOXORA_PUBLIC_BASE_URL overrides internal HTTP proxy scheme/host for signature verification
+        with patch.dict(os.environ, {**keys_env, "VOXORA_PUBLIC_BASE_URL": "https://voice.example.com"}):
+            ext_url = "https://voice.example.com/voice/twilio/twiml?play_url=https://cdn.example/a.wav"
+            ext_sig = compute_twilio_signature(token, ext_url, {})
+            int_sig = compute_twilio_signature(
+                token, "http://testserver/voice/twilio/twiml?play_url=https://cdn.example/a.wav", {}
+            )
+            self.assertEqual(
+                self.client.post(
+                    "/voice/twilio/twiml?play_url=https://cdn.example/a.wav",
+                    headers={"X-Twilio-Signature": int_sig},
+                ).status_code,
+                403,
+            )
+            self.assertEqual(
+                self.client.post(
+                    "/voice/twilio/twiml?play_url=https://cdn.example/a.wav",
+                    headers={"X-Twilio-Signature": ext_sig},
+                ).status_code,
+                200,
+            )
+
+        # 2. Untrusted X-Forwarded-* headers are ignored; trusted proxy CIDR is honored
+        fake_req = MagicMock()
+        fake_req.url = MagicMock(scheme="http", netloc="internal:8000", path="/voice/twilio/twiml", query="x=1")
+        fake_req.url.__str__ = lambda self_: "http://internal:8000/voice/twilio/twiml?x=1"
+        fake_req.headers = {"x-forwarded-proto": "https", "x-forwarded-host": "proxy.example.com"}
+        fake_req.client = MagicMock(host="203.0.113.99")
+        with patch.dict(os.environ, {"VOXORA_PUBLIC_BASE_URL": "", "VOXORA_TRUSTED_PROXIES": "10.0.0.0/8"}):
+            self.assertEqual(reconstruct_external_url(fake_req), "http://internal:8000/voice/twilio/twiml?x=1")
+            fake_req.client = MagicMock(host="10.1.2.3")
+            self.assertEqual(reconstruct_external_url(fake_req), "https://proxy.example.com/voice/twilio/twiml?x=1")
+
+        # 3. Twilio signature NEVER bypasses profile ownership or legacy quarantine
+        with patch.dict(os.environ, keys_env):
+            aud_url = "http://testserver/voice/twilio/audio"
+            aud_sig = compute_twilio_signature(token, aud_url, {})
+            # Missing caller API key & no VOXORA_TWILIO_OWNER_ID -> 401
+            self.assertEqual(
+                self.client.post(
+                    "/voice/twilio/audio",
+                    json={"text": "No owner", "voice_profile_id": alice_pid},
+                    headers={"X-Twilio-Signature": aud_sig},
+                ).status_code,
+                401,
+            )
+            # Bob with valid Twilio sig cannot synthesize Alice's profile -> 403
+            self.assertEqual(
+                self.client.post(
+                    "/voice/twilio/audio",
+                    json={"text": "Cross tenant", "voice_profile_id": alice_pid},
+                    headers={"X-Twilio-Signature": aud_sig, "X-API-Key": "k_bob"},
+                ).status_code,
+                403,
+            )
+            # Alice with valid Twilio sig cannot access quarantined unowned legacy profile -> 403
+            self.assertEqual(
+                self.client.post(
+                    "/voice/twilio/audio",
+                    json={"text": "Quarantined", "voice_profile_id": legacy_pid},
+                    headers={"X-Twilio-Signature": aud_sig, "X-API-Key": "k_alice"},
+                ).status_code,
+                403,
+            )
+
+        # Bound VOXORA_TWILIO_OWNER_ID=alice works for Alice's profile & still blocks Bob / legacy
+        with patch.dict(os.environ, {**keys_env, "VOXORA_TWILIO_OWNER_ID": "alice"}):
+            aud_url = "http://testserver/voice/twilio/audio"
+            aud_sig = compute_twilio_signature(token, aud_url, {})
+            self.assertEqual(
+                self.client.post(
+                    "/voice/twilio/audio",
+                    json={"text": "Bound service ok", "voice_profile_id": alice_pid},
+                    headers={"X-Twilio-Signature": aud_sig},
+                ).status_code,
+                200,
+            )
+            self.assertEqual(
+                self.client.post(
+                    "/voice/twilio/audio",
+                    json={"text": "Bound cannot read legacy", "voice_profile_id": legacy_pid},
+                    headers={"X-Twilio-Signature": aud_sig},
+                ).status_code,
+                403,
+            )
+
+    def test_ws11_2_websocket_origin_validation(self) -> None:
+        with patch.dict(os.environ, {"VOXORA_API_KEYS": "alice:k_alice"}):
+            pid = self._register_profile(headers={"X-API-Key": "k_alice"})
+
+            # 1. Configured VOXORA_CORS_ORIGINS: allowed succeeds, disallowed/null rejected before accept
+            with patch.dict(os.environ, {"VOXORA_CORS_ORIGINS": "https://app.voxora.example"}):
+                t_bad = self.client.post("/ws/ticket", headers={"X-API-Key": "k_alice"}).json()["ticket"]
+                with self.assertRaises(WebSocketDisconnect):
+                    with self.client.websocket_connect(
+                        f"/ws/synthesize?ticket={t_bad}",
+                        headers={"Origin": "https://evil.example.com"},
+                    ):
+                        pass
+
+                t_null = self.client.post("/ws/ticket", headers={"X-API-Key": "k_alice"}).json()["ticket"]
+                with self.assertRaises(WebSocketDisconnect):
+                    with self.client.websocket_connect(
+                        f"/ws/synthesize?ticket={t_null}",
+                        headers={"Origin": "null"},
+                    ):
+                        pass
+
+                t_ok = self.client.post("/ws/ticket", headers={"X-API-Key": "k_alice"}).json()["ticket"]
+                with self.client.websocket_connect(
+                    f"/ws/synthesize?ticket={t_ok}",
+                    headers={"Origin": "https://app.voxora.example"},
+                ) as ws:
+                    ws.send_json({"text": "Origin allowed", "voice_profile_id": pid})
+                    ev = ws.receive_json()
+                    self.assertEqual(ev["event"], "ttfa")
+
+                # Missing Origin permitted for authenticated non-browser client by default
+                t_no_orig = self.client.post("/ws/ticket", headers={"X-API-Key": "k_alice"}).json()["ticket"]
+                with self.client.websocket_connect(f"/ws/synthesize?ticket={t_no_orig}") as ws:
+                    ws.send_json({"text": "Non-browser ok", "voice_profile_id": pid})
+                    self.assertEqual(ws.receive_json()["event"], "ttfa")
+
+                # Missing Origin rejected when VOXORA_WS_REQUIRE_ORIGIN=1
+                with patch.dict(os.environ, {"VOXORA_WS_REQUIRE_ORIGIN": "1"}):
+                    t_req = self.client.post("/ws/ticket", headers={"X-API-Key": "k_alice"}).json()["ticket"]
+                    with self.assertRaises(WebSocketDisconnect):
+                        with self.client.websocket_connect(f"/ws/synthesize?ticket={t_req}"):
+                            pass
+
+            # 2. When VOXORA_CORS_ORIGINS is empty, cross-origin rejected; same-origin allowed
+            with patch.dict(os.environ, {"VOXORA_CORS_ORIGINS": ""}):
+                t_x = self.client.post("/ws/ticket", headers={"X-API-Key": "k_alice"}).json()["ticket"]
+                with self.assertRaises(WebSocketDisconnect):
+                    with self.client.websocket_connect(
+                        f"/ws/synthesize?ticket={t_x}",
+                        headers={"Origin": "https://attacker.example"},
+                    ):
+                        pass
+                t_same = self.client.post("/ws/ticket", headers={"X-API-Key": "k_alice"}).json()["ticket"]
+                with self.client.websocket_connect(
+                    f"/ws/synthesize?ticket={t_same}",
+                    headers={"Origin": "http://testserver"},
+                ) as ws:
+                    ws.send_json({"text": "Same origin ok", "voice_profile_id": pid})
+                    self.assertEqual(ws.receive_json()["event"], "ttfa")
+
+    def test_ws11_2_single_worker_production_guard(self) -> None:
+        base_prod = {
+            "VOXORA_ENV": "production",
+            "VOXORA_MASTER_KEY": self.master_key,
+            "VOXORA_API_KEYS": "alice:k_alice",
+        }
+        with patch.dict(os.environ, base_prod, clear=False):
+            # Single worker allowed
+            validate_production_config(workers=1)
+            # Explicit workers > 1 blocked
+            with self.assertRaises(RuntimeError):
+                validate_production_config(workers=2)
+
+        for env_key in ("WEB_CONCURRENCY", "VOXORA_WORKERS", "UVICORN_WORKERS"):
+            with patch.dict(os.environ, {**base_prod, env_key: "2"}, clear=False):
+                with self.assertRaises(RuntimeError):
+                    validate_production_config()
+
+        import voxora_cli
+
+        with patch.dict(os.environ, base_prod, clear=False):
+            with patch("uvicorn.run") as mock_run:
+                rc = voxora_cli.main(["serve", "--workers", "2"])
+                self.assertEqual(rc, 1)
+                mock_run.assert_not_called()
 
 
 if __name__ == "__main__":
