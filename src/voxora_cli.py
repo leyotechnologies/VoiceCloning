@@ -316,7 +316,7 @@ def _cmd_profile_delete(args: argparse.Namespace) -> int:
 
 def _cmd_profile_consent_challenge(args: argparse.Namespace) -> int:
     with _make_client(args) as client:
-        res = client.consent_challenge(subject_name=args.name)
+        res = client.consent_challenge(subject_name=args.name, profile_id=args.profile_id)
     lines = [
         f"Challenge ID: {res.get('challenge_id')}",
         f"Phrase:       {res.get('phrase')}",
@@ -616,6 +616,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_pch = prof_sub.add_parser("consent-challenge", parents=[common], help="Generate a spoken consent anti-replay phrase")
     p_pch.add_argument("--name", default="speaker")
+    p_pch.add_argument("--profile-id", default=None, help="Bind challenge to a specific voice profile ID")
     p_pch.set_defaults(func=_cmd_profile_consent_challenge)
 
     p_pver = prof_sub.add_parser("verify-consent", parents=[common], help="Verify spoken consent audio against a profile")

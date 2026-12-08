@@ -8,6 +8,7 @@ import json
 import os
 import secrets
 import sys
+import threading
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
@@ -56,10 +57,21 @@ class VoiceProfileManager:
         self.storage = SecureStorage(self.storage_dir)
         self._embedding_fn = embedding_fn
         self._scorer = None
+        self._locks_guard = threading.Lock()
+        self._profile_locks: Dict[str, threading.RLock] = {}
+        self._audit_lock = threading.Lock()
         self._on_revoke_callbacks: List[Callable[[str], None]] = []
         if on_revoke is not None:
             self._on_revoke_callbacks.append(on_revoke)
         self._ensure_storage_structure()
+
+    def _profile_lock(self, profile_id: str) -> threading.RLock:
+        with self._locks_guard:
+            lock = self._profile_locks.get(profile_id)
+            if lock is None:
+                lock = threading.RLock()
+                self._profile_locks[profile_id] = lock
+            return lock
 
     def register_revoke_callback(self, callback: Callable[[str], None]) -> None:
         if callback not in self._on_revoke_callbacks:
@@ -87,8 +99,9 @@ class VoiceProfileManager:
         }
         if detail:
             entry["detail"] = detail
-        with open(audit_path, "a", encoding="utf-8") as fh:
-            fh.write(json.dumps(entry, ensure_ascii=False) + "\n")
+        with self._audit_lock:
+            with open(audit_path, "a", encoding="utf-8") as fh:
+                fh.write(json.dumps(entry, ensure_ascii=False) + "\n")
 
     @staticmethod
     def _generate_profile_id() -> str:
@@ -333,18 +346,19 @@ class VoiceProfileManager:
 
     def load_reference_audio(self, profile_id: str) -> bytes:
         """Decrypt and integrity-verify reference WAV bytes; raise ConsentRevokedError if revoked."""
-        meta = self.get_profile(profile_id)
-        if not self.is_authorized(meta):
-            self._append_audit("load_reference_audio", profile_id, "denied_revoked")
-            raise ConsentRevokedError(f"Consent for profile {profile_id} has been revoked.")
+        with self._profile_lock(profile_id):
+            meta = self.get_profile(profile_id)
+            if not self.is_authorized(meta):
+                self._append_audit("load_reference_audio", profile_id, "denied_revoked")
+                raise ConsentRevokedError(f"Consent for profile {profile_id} has been revoked.")
 
-        audio_bytes = self.storage.load_encrypted_audio(profile_id)
-        actual_hash = hashlib.sha256(audio_bytes).hexdigest()
-        if actual_hash != meta.get("reference_audio_hash"):
-            raise ProfileEncryptionError(
-                f"Reference audio integrity hash mismatch for profile {profile_id}."
-            )
-        return audio_bytes
+            audio_bytes = self.storage.load_encrypted_audio(profile_id)
+            actual_hash = hashlib.sha256(audio_bytes).hexdigest()
+            if actual_hash != meta.get("reference_audio_hash"):
+                raise ProfileEncryptionError(
+                    f"Reference audio integrity hash mismatch for profile {profile_id}."
+                )
+            return audio_bytes
 
     def load_reference_waveform(self, profile_id: str) -> Tuple[torch.Tensor, int]:
         """Decrypt reference audio into an in-memory (1 x T float32 tensor, sample_rate) tuple."""
@@ -357,63 +371,75 @@ class VoiceProfileManager:
 
     def load_embedding(self, profile_id: str) -> np.ndarray:
         """Decrypt speaker embedding; raise ConsentRevokedError if revoked."""
-        meta = self.get_profile(profile_id)
-        if not self.is_authorized(meta):
-            raise ConsentRevokedError(f"Consent for profile {profile_id} has been revoked.")
-        raw = self.storage.load_encrypted_embedding(profile_id)
-        payload = json.loads(raw.decode("utf-8"))
-        return np.asarray(payload["vector"], dtype=np.float32)
+        with self._profile_lock(profile_id):
+            meta = self.get_profile(profile_id)
+            if not self.is_authorized(meta):
+                raise ConsentRevokedError(f"Consent for profile {profile_id} has been revoked.")
+            raw = self.storage.load_encrypted_embedding(profile_id)
+            payload = json.loads(raw.decode("utf-8"))
+            return np.asarray(payload["vector"], dtype=np.float32)
 
     def revoke_consent(self, profile_id: str) -> bool:
         """Persist revoked status first, invalidate caches, then delete encrypted biometrics."""
         try:
-            meta = self.get_profile(profile_id)
-        except (ValueError, InvalidInputError):
+            self.storage.validate_profile_id(profile_id)
+        except InvalidInputError:
             return False
 
-        revoked_at = _utc_iso()
-        # Step 1: persist revoked + pending_deletion=True BEFORE deleting files
-        meta["status"] = self.STATUS_REVOKED
-        meta["consent_status"] = self.CONSENT_STATUS_REVOKED
-        meta["revoked_at"] = revoked_at
-        meta["pending_deletion"] = True
-        self.storage.write_json(profile_id, self.storage.META_FILE, meta)
+        with self._profile_lock(profile_id):
+            try:
+                meta = self.get_profile(profile_id)
+            except (ValueError, InvalidInputError):
+                return False
 
-        consent = self.storage.read_json(profile_id, self.storage.CONSENT_FILE)
-        if consent is not None:
-            consent["revoked_at"] = revoked_at
-            self.storage.write_json(profile_id, self.storage.CONSENT_FILE, consent)
-
-        # Step 2: invalidate any cached prompts
-        for cb in self._on_revoke_callbacks:
-            cb(profile_id)
-
-        # Step 3: delete encrypted audio & embedding
-        deleted = self.storage.delete_profile_artifacts(profile_id)
-        if deleted:
-            meta["pending_deletion"] = False
+            revoked_at = _utc_iso()
+            # Step 1: persist revoked + pending_deletion=True BEFORE deleting files
+            meta["status"] = self.STATUS_REVOKED
+            meta["consent_status"] = self.CONSENT_STATUS_REVOKED
+            meta["revoked_at"] = revoked_at
+            meta["pending_deletion"] = True
+            meta["is_primary_active"] = False
+            meta["spoken_consent_verified"] = False
             self.storage.write_json(profile_id, self.storage.META_FILE, meta)
-            self._append_audit("revoke_consent", profile_id, "success")
-            return True
 
-        self._append_audit("revoke_consent", profile_id, "pending_deletion")
-        return False
+            consent = self.storage.read_json(profile_id, self.storage.CONSENT_FILE)
+            if consent is not None:
+                consent["revoked_at"] = revoked_at
+                if isinstance(consent.get("spoken_verification"), dict):
+                    consent["spoken_verification"]["verified"] = False
+                self.storage.write_json(profile_id, self.storage.CONSENT_FILE, consent)
+
+            # Step 2: invalidate any cached prompts
+            for cb in self._on_revoke_callbacks:
+                cb(profile_id)
+
+            # Step 3: delete encrypted audio & embedding
+            deleted = self.storage.delete_profile_artifacts(profile_id)
+            if deleted:
+                meta["pending_deletion"] = False
+                self.storage.write_json(profile_id, self.storage.META_FILE, meta)
+                self._append_audit("revoke_consent", profile_id, "success")
+                return True
+
+            self._append_audit("revoke_consent", profile_id, "pending_deletion")
+            return False
 
     def retry_deletion(self, profile_id: str) -> bool:
         """Retry deleting biometric artifacts for a revoked profile with pending_deletion=True."""
-        meta = self.get_profile(profile_id)
-        if meta.get("status") != self.STATUS_REVOKED:
-            raise InvalidInputError(f"Profile {profile_id} is not revoked.")
+        with self._profile_lock(profile_id):
+            meta = self.get_profile(profile_id)
+            if meta.get("status") != self.STATUS_REVOKED:
+                raise InvalidInputError(f"Profile {profile_id} is not revoked.")
 
-        deleted = self.storage.delete_profile_artifacts(profile_id)
-        if deleted:
-            meta["pending_deletion"] = False
-            self.storage.write_json(profile_id, self.storage.META_FILE, meta)
-            self._append_audit("retry_deletion", profile_id, "success")
-            return True
+            deleted = self.storage.delete_profile_artifacts(profile_id)
+            if deleted:
+                meta["pending_deletion"] = False
+                self.storage.write_json(profile_id, self.storage.META_FILE, meta)
+                self._append_audit("retry_deletion", profile_id, "success")
+                return True
 
-        self._append_audit("retry_deletion", profile_id, "pending_deletion")
-        return False
+            self._append_audit("retry_deletion", profile_id, "pending_deletion")
+            return False
 
     def retry_pending_deletions(self) -> Dict[str, bool]:
         """Retry deletion across all revoked profiles marked pending_deletion=True."""
@@ -537,6 +563,56 @@ class VoiceProfileManager:
                 rotated.append(pid)
                 self._append_audit("rotate_master_key", pid, "success")
         return {"rotated": rotated, "skipped_revoked": skipped_revoked}
+
+    def record_spoken_consent_verification(
+        self,
+        profile_id: str,
+        *,
+        challenge_id: str,
+        speaker_similarity: float,
+        cer: float,
+    ) -> Dict[str, Any]:
+        """Persist passed spoken-consent verification in meta.json and consent.json."""
+        with self._profile_lock(profile_id):
+            meta = self.get_profile(profile_id)
+            if not self.is_authorized(meta):
+                raise ConsentRevokedError(f"Consent for profile {profile_id} has been revoked.")
+
+            verified_at = _utc_iso()
+            record = {
+                "verified": True,
+                "challenge_id": challenge_id,
+                "verified_at": verified_at,
+                "speaker_similarity": round(float(speaker_similarity), 4),
+                "cer": round(float(cer), 4),
+            }
+            meta["spoken_consent_verified"] = True
+            meta["spoken_consent_verified_at"] = verified_at
+            meta["spoken_consent_challenge_id"] = challenge_id
+            self.storage.write_json(profile_id, self.storage.META_FILE, meta)
+
+            consent = self.storage.read_json(profile_id, self.storage.CONSENT_FILE)
+            if consent is not None:
+                consent["spoken_verification"] = record
+                self.storage.write_json(profile_id, self.storage.CONSENT_FILE, consent)
+
+            self._append_audit("verify_spoken_consent", profile_id, "success", detail=f"challenge={challenge_id}")
+            return meta
+
+    def migrate_legacy_profile_owner(self, profile_id: str, new_owner_id: str) -> Dict[str, Any]:
+        """Explicit administrative migration assigning owner_id to an unowned legacy profile."""
+        if not isinstance(new_owner_id, str) or not new_owner_id.strip():
+            raise InvalidInputError("new_owner_id must be a non-empty string.")
+        with self._profile_lock(profile_id):
+            meta = self.get_profile(profile_id)
+            current = meta.get("owner_id")
+            if isinstance(current, str) and current.strip():
+                raise InvalidInputError(f"Profile {profile_id} already has an owner.")
+            meta["owner_id"] = new_owner_id.strip()
+            meta.pop("quarantined", None)
+            self.storage.write_json(profile_id, self.storage.META_FILE, meta)
+            self._append_audit("migrate_legacy_owner", profile_id, "success")
+            return meta
 
     def delete_profile(self, profile_id: str) -> bool:
         return self.revoke_consent(profile_id)

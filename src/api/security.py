@@ -1,32 +1,47 @@
-"""API key auth, CORS, request tracing, security headers, upload guards, rate limits, and /metrics."""
+"""API key auth, WebSocket tickets, CORS, tracing, headers, upload/rate limits, metrics, and bounded GPU coordination."""
 
 from __future__ import annotations
 
-import asyncio
 from collections import defaultdict, deque
+from contextlib import contextmanager
+from dataclasses import dataclass
 import hmac
 import json
 import logging
 import os
 import re
+import secrets
 import threading
 import time
-from typing import Any, Deque, Dict, List, Optional
+from typing import Any, Callable, Deque, Dict, Iterator, List, Optional, Tuple, TypeVar
 import uuid
 
+import anyio
 from fastapi import HTTPException, Request, UploadFile, WebSocket
+from fastapi.responses import JSONResponse
 from starlette.middleware.cors import CORSMiddleware
 from starlette.types import ASGIApp, Receive, Scope, Send
 import torch
 
-from engine.exceptions.errors import ProfileEncryptionError
+from engine.exceptions.errors import InvalidInputError, ProfileEncryptionError, ResourceExhaustedError
 from engine.profile.storage import SecureStorage
 
 logger = logging.getLogger("voxora.api")
 
+_T = TypeVar("_T")
+
 _REQUEST_ID_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,128}$")
 _DEFAULT_MAX_UPLOAD_MB = 25
-_PUBLIC_CACHEABLE_PATHS = {"/dashboard", "/listening-test", "/manifest.webmanifest", "/sw.js", "/docs", "/openapi.json"}
+_DEFAULT_WS_TICKET_TTL_S = 60.0
+_DEFAULT_GPU_LOCK_TIMEOUT_S = 30.0
+_PUBLIC_CACHEABLE_PATHS = {
+    "/dashboard",
+    "/listening-test",
+    "/manifest.webmanifest",
+    "/sw.js",
+    "/docs",
+    "/openapi.json",
+}
 
 SECURITY_HEADERS: Dict[str, str] = {
     "X-Content-Type-Options": "nosniff",
@@ -63,6 +78,11 @@ def parse_api_keys_env() -> Dict[str, str]:
     return mapping
 
 
+def is_auth_enabled() -> bool:
+    """Return True when VOXORA_API_KEYS configures at least one API key."""
+    return bool(parse_api_keys_env())
+
+
 def parse_cors_origins_env() -> List[str]:
     """Parse VOXORA_CORS_ORIGINS comma-separated allowlist."""
     raw = os.getenv("VOXORA_CORS_ORIGINS", "").strip()
@@ -92,6 +112,15 @@ def get_max_upload_bytes() -> int:
     except ValueError:
         mb = _DEFAULT_MAX_UPLOAD_MB
     return max(mb, 1) * 1024 * 1024
+
+
+def get_gpu_lock_timeout_s() -> float:
+    """Return max GPU lock wait timeout in seconds from VOXORA_GPU_LOCK_TIMEOUT_S."""
+    raw = os.getenv("VOXORA_GPU_LOCK_TIMEOUT_S", str(_DEFAULT_GPU_LOCK_TIMEOUT_S)).strip()
+    try:
+        return max(0.01, float(raw))
+    except ValueError:
+        return _DEFAULT_GPU_LOCK_TIMEOUT_S
 
 
 def is_production_env() -> bool:
@@ -140,7 +169,7 @@ def log_structured_request(
     client_host: str,
     authenticated: bool,
 ) -> None:
-    """Emit a non-secret structured JSON log entry for every HTTP request."""
+    """Emit a non-secret structured JSON log entry (never logs query strings, tickets, or keys)."""
     payload = {
         "event": "http_request",
         "request_id": request_id,
@@ -185,11 +214,104 @@ class DynamicCORSMiddleware(CORSMiddleware):
         await super().__call__(scope, receive, send)
 
 
-class SlidingWindowRateLimiter:
-    """Thread-safe per-principal 60-second sliding-window rate limiter."""
+class _BodyTooLargeError(Exception):
+    """Raised by MaxBodySizeMiddleware when streamed HTTP body exceeds limit."""
 
-    def __init__(self, limit_per_min: Optional[int] = None) -> None:
+
+class MaxBodySizeMiddleware:
+    """Pure ASGI middleware enforcing max request body bytes for both Content-Length and chunked uploads."""
+
+    def __init__(self, app: ASGIApp) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http" or scope.get("method") not in ("POST", "PUT", "PATCH"):
+            await self.app(scope, receive, send)
+            return
+
+        max_bytes = get_max_upload_bytes()
+        headers_list = scope.get("headers") or []
+        req_id: Optional[str] = None
+        client = scope.get("client")
+        client_host = client[0] if client else "anonymous"
+        has_auth = False
+        content_len_too_large = False
+
+        for k, v in headers_list:
+            lk = k.lower()
+            if lk == b"content-length":
+                try:
+                    if int(v.decode("latin1")) > max_bytes:
+                        content_len_too_large = True
+                except ValueError:
+                    pass
+            elif lk == b"x-request-id":
+                req_id = sanitize_request_id(v.decode("latin1", errors="ignore"))
+            elif lk in (b"x-api-key", b"authorization"):
+                has_auth = True
+
+        req_id = req_id or sanitize_request_id(None)
+        path = scope.get("path", "/")
+
+        async def _send_413() -> None:
+            resp = JSONResponse(
+                status_code=413,
+                content={"detail": f"Request payload exceeds maximum allowed size ({max_bytes} bytes)."},
+            )
+            resp.headers["X-Request-ID"] = req_id
+            apply_security_headers(resp.headers, path)
+            log_structured_request(
+                request_id=req_id,
+                method=scope.get("method", "POST"),
+                path=path,
+                status_code=413,
+                duration_ms=0.0,
+                client_host=client_host,
+                authenticated=has_auth,
+            )
+            await resp(scope, receive, send)
+
+        if content_len_too_large:
+            await _send_413()
+            return
+
+        bytes_seen = 0
+        exceeded = False
+        response_started = False
+
+        async def _guarded_receive():
+            nonlocal bytes_seen, exceeded
+            msg = await receive()
+            if msg.get("type") == "http.request":
+                bytes_seen += len(msg.get("body", b""))
+                if bytes_seen > max_bytes:
+                    exceeded = True
+                    raise _BodyTooLargeError()
+            return msg
+
+        async def _tracking_send(message):
+            nonlocal response_started
+            if exceeded:
+                return
+            if message.get("type") == "http.response.start":
+                response_started = True
+            await send(message)
+
+        try:
+            await self.app(scope, _guarded_receive, _tracking_send)
+        except _BodyTooLargeError:
+            pass
+
+        if exceeded and not response_started:
+            await _send_413()
+
+
+class SlidingWindowRateLimiter:
+    """Thread-safe bounded per-principal 60-second sliding-window rate limiter."""
+
+    def __init__(self, limit_per_min: Optional[int] = None, max_principals: int = 10000) -> None:
         self._limit_override = limit_per_min
+        self._max_principals = max(100, int(max_principals))
         self._hits: Dict[str, Deque[float]] = defaultdict(deque)
         self._lock = threading.Lock()
 
@@ -198,6 +320,14 @@ class SlidingWindowRateLimiter:
             return self._limit_override
         return int(os.getenv("VOXORA_RATE_LIMIT_PER_MIN", "60"))
 
+    def _prune_stale_locked(self, cutoff: float) -> None:
+        empty_keys = [k for k, dq in self._hits.items() if not dq or dq[-1] < cutoff]
+        for k in empty_keys:
+            self._hits.pop(k, None)
+        while len(self._hits) > self._max_principals:
+            oldest = next(iter(self._hits))
+            self._hits.pop(oldest, None)
+
     def check_and_consume(self, principal: str) -> None:
         limit = self.current_limit()
         if limit <= 0:
@@ -205,6 +335,8 @@ class SlidingWindowRateLimiter:
         now = time.monotonic()
         cutoff = now - 60.0
         with self._lock:
+            if len(self._hits) > self._max_principals // 2:
+                self._prune_stale_locked(cutoff)
             q = self._hits[principal]
             while q and q[0] < cutoff:
                 q.popleft()
@@ -218,6 +350,196 @@ class SlidingWindowRateLimiter:
     def reset(self) -> None:
         with self._lock:
             self._hits.clear()
+
+
+@dataclass
+class WsTicketRecord:
+    ticket: str
+    owner_id: Optional[str]
+    operation: str
+    issued_at: float
+    expires_at: float
+    used: bool = False
+
+
+class WsTicketStore:
+    """Short-lived, single-use WebSocket ticket store bound to (owner_id, operation)."""
+
+    def __init__(self, ttl_seconds: Optional[float] = None, max_entries: int = 2000) -> None:
+        self._ttl_override = ttl_seconds
+        self._max_entries = max(50, int(max_entries))
+        self._lock = threading.Lock()
+        self._tickets: Dict[str, WsTicketRecord] = {}
+
+    def _effective_ttl(self, ttl_seconds: Optional[float] = None) -> float:
+        if ttl_seconds is not None:
+            return max(0.01, float(ttl_seconds))
+        if self._ttl_override is not None:
+            return max(0.01, float(self._ttl_override))
+        raw = os.getenv("VOXORA_WS_TICKET_TTL_S", str(_DEFAULT_WS_TICKET_TTL_S)).strip()
+        try:
+            return max(1.0, float(raw))
+        except ValueError:
+            return _DEFAULT_WS_TICKET_TTL_S
+
+    def _prune_locked(self, now: float) -> None:
+        expired = [tok for tok, rec in self._tickets.items() if rec.expires_at <= now or rec.used]
+        for tok in expired:
+            self._tickets.pop(tok, None)
+        while len(self._tickets) >= self._max_entries:
+            oldest = next(iter(self._tickets))
+            self._tickets.pop(oldest, None)
+
+    def issue_ticket(
+        self,
+        *,
+        owner_id: Optional[str],
+        operation: str = "/ws/synthesize",
+        ttl_seconds: Optional[float] = None,
+    ) -> Dict[str, Any]:
+        """Issue a cryptographically random, short-lived, single-use WS ticket."""
+        now = time.time()
+        ttl = self._effective_ttl(ttl_seconds)
+        token = secrets.token_urlsafe(24)
+        rec = WsTicketRecord(
+            ticket=token,
+            owner_id=owner_id,
+            operation=operation,
+            issued_at=now,
+            expires_at=now + ttl,
+            used=False,
+        )
+        with self._lock:
+            self._prune_locked(now)
+            self._tickets[token] = rec
+        return {
+            "ticket": token,
+            "operation": operation,
+            "expires_in_s": round(ttl, 2),
+        }
+
+    def consume_ticket(
+        self,
+        ticket: str,
+        *,
+        expected_operation: str = "/ws/synthesize",
+        expected_owner: Optional[str] = None,
+        has_header_auth: bool = False,
+    ) -> Tuple[bool, Optional[str], str]:
+        """Validate and atomically consume a single-use WS ticket."""
+        tok = (ticket or "").strip()
+        if not tok:
+            return False, None, "Empty WebSocket ticket."
+        now = time.time()
+        with self._lock:
+            rec = self._tickets.get(tok)
+            if rec is None:
+                return False, None, "Invalid or unknown WebSocket ticket."
+            if rec.expires_at <= now:
+                self._tickets.pop(tok, None)
+                return False, None, "WebSocket ticket has expired."
+            if rec.used:
+                self._tickets.pop(tok, None)
+                return False, None, "WebSocket ticket has already been used."
+            if rec.operation != expected_operation:
+                return False, None, "WebSocket ticket is not valid for this operation."
+            if has_header_auth and rec.owner_id != expected_owner:
+                return False, None, "WebSocket ticket owner does not match caller credentials."
+            if is_auth_enabled() and rec.owner_id is None:
+                return False, None, "WebSocket ticket lacks an authenticated owner."
+            rec.used = True
+            self._tickets.pop(tok, None)
+            return True, rec.owner_id, "ok"
+
+    def reset(self) -> None:
+        with self._lock:
+            self._tickets.clear()
+
+
+class GpuInferenceCoordinator:
+    """Single-layer threading.Condition GPU slot coordinator with bounded wait & AnyIO offload.
+
+    Avoids mixing asyncio.Lock and threading.Lock across async routes and worker threads.
+    """
+
+    def __init__(self, timeout_s: Optional[float] = None) -> None:
+        self._timeout_override = timeout_s
+        self._cond = threading.Condition()
+        self._busy = False
+
+    def effective_timeout(self, timeout_s: Optional[float] = None) -> float:
+        if timeout_s is not None:
+            return max(0.01, float(timeout_s))
+        if self._timeout_override is not None:
+            return max(0.01, float(self._timeout_override))
+        return get_gpu_lock_timeout_s()
+
+    def acquire(
+        self,
+        *,
+        timeout: Optional[float] = None,
+        cancel_event: Optional[threading.Event] = None,
+    ) -> bool:
+        """Wait up to timeout seconds in a worker thread for exclusive GPU execution."""
+        deadline = time.monotonic() + self.effective_timeout(timeout)
+        with self._cond:
+            while self._busy:
+                if cancel_event is not None and cancel_event.is_set():
+                    return False
+                remaining = deadline - time.monotonic()
+                if remaining <= 0.0:
+                    return False
+                step = min(remaining, 0.05) if cancel_event is not None else remaining
+                self._cond.wait(timeout=step)
+            if cancel_event is not None and cancel_event.is_set():
+                return False
+            self._busy = True
+            return True
+
+    def release(self) -> None:
+        with self._cond:
+            self._busy = False
+            self._cond.notify_all()
+
+    @contextmanager
+    def slot(
+        self,
+        *,
+        timeout: Optional[float] = None,
+        cancel_event: Optional[threading.Event] = None,
+    ) -> Iterator[None]:
+        """Acquire exclusive GPU slot with bounded wait or raise ResourceExhaustedError."""
+        acquired = self.acquire(timeout=timeout, cancel_event=cancel_event)
+        if not acquired:
+            if cancel_event is not None and cancel_event.is_set():
+                raise InvalidInputError("Request cancelled while waiting for GPU slot.")
+            raise ResourceExhaustedError(
+                f"GPU inference queue timed out after {self.effective_timeout(timeout):.2f}s."
+            )
+        try:
+            yield
+        finally:
+            self.release()
+
+    def is_busy(self) -> bool:
+        with self._cond:
+            return self._busy
+
+    async def run(
+        self,
+        fn: Callable[..., _T],
+        *args: Any,
+        timeout: Optional[float] = None,
+        cancel_event: Optional[threading.Event] = None,
+        **kwargs: Any,
+    ) -> _T:
+        """Run a blocking GPU callable off the event loop under the bounded GPU slot."""
+
+        def _worker() -> _T:
+            with self.slot(timeout=timeout, cancel_event=cancel_event):
+                return fn(*args, **kwargs)
+
+        return await anyio.to_thread.run_sync(_worker)
 
 
 class MetricsRegistry:
@@ -284,29 +606,32 @@ class MetricsRegistry:
 
 
 rate_limiter = SlidingWindowRateLimiter()
+ws_ticket_store = WsTicketStore()
+gpu_coordinator = GpuInferenceCoordinator()
 metrics_registry = MetricsRegistry()
-gpu_inference_lock = asyncio.Lock()
+
+
+def _extract_header_api_key(headers: Any) -> str:
+    provided = str(headers.get("x-api-key", "")).strip()
+    if provided:
+        return provided
+    auth = str(headers.get("authorization", "")).strip()
+    if auth.lower().startswith("bearer "):
+        return auth[7:].strip()
+    return ""
 
 
 def _authenticate_credentials(
     *,
     headers: Any,
     client_host: str,
-    query_api_key: Optional[str] = None,
 ) -> Optional[str]:
     keys = parse_api_keys_env()
     if not keys:
         rate_limiter.check_and_consume(client_host)
         return None
 
-    provided = str(headers.get("x-api-key", "")).strip()
-    if not provided:
-        auth = str(headers.get("authorization", "")).strip()
-        if auth.lower().startswith("bearer "):
-            provided = auth[7:].strip()
-    if not provided and query_api_key:
-        provided = query_api_key.strip()
-
+    provided = _extract_header_api_key(headers)
     if not provided:
         raise HTTPException(status_code=401, detail="Missing API key (X-API-Key or Bearer token required).")
 
@@ -322,21 +647,69 @@ def _authenticate_credentials(
     return matched_owner
 
 
+def enforce_rate_limit(request: Request, bucket: str = "public") -> None:
+    """Rate-limit unauthenticated / webhook routes using client IP or caller principal."""
+    client_host = request.client.host if request.client else "anonymous"
+    rate_limiter.check_and_consume(f"{bucket}:{client_host}")
+
+
 def authenticate_request(request: Request) -> Optional[str]:
     """Authenticate API key when VOXORA_API_KEYS is set; return owner_id or None in open dev mode."""
     client_host = request.client.host if request.client else "anonymous"
     return _authenticate_credentials(headers=request.headers, client_host=client_host)
 
 
-def authenticate_websocket(websocket: WebSocket) -> Optional[str]:
-    """Authenticate WebSocket connection via headers or ?api_key= query parameter."""
+def authenticate_websocket_upgrade(
+    websocket: WebSocket,
+    *,
+    expected_operation: str = "/ws/synthesize",
+) -> Tuple[bool, Optional[str], int, str]:
+    """Authenticate WebSocket BEFORE accept(): forbids query ?api_key=, enforces short-lived WS tickets."""
+    if "api_key" in websocket.query_params:
+        return False, None, 4401, "Query-string api_key authentication is disabled; request a /ws/ticket."
+
     client_host = websocket.client.host if websocket.client else "anonymous"
-    query_key = websocket.query_params.get("api_key")
-    return _authenticate_credentials(
-        headers=websocket.headers,
-        client_host=client_host,
-        query_api_key=query_key,
-    )
+    header_key = _extract_header_api_key(websocket.headers)
+    header_owner: Optional[str] = None
+    has_header_auth = bool(header_key)
+
+    if has_header_auth and is_auth_enabled():
+        try:
+            header_owner = _authenticate_credentials(headers=websocket.headers, client_host=client_host)
+        except HTTPException as exc:
+            code = 4429 if exc.status_code == 429 else 4401
+            return False, None, code, str(exc.detail)
+    else:
+        try:
+            rate_limiter.check_and_consume(f"ws:{client_host}")
+        except HTTPException as exc:
+            return False, None, 4429, str(exc.detail)
+
+    raw_ticket = websocket.query_params.get("ticket")
+    if raw_ticket is not None:
+        ok, ticket_owner, reason = ws_ticket_store.consume_ticket(
+            raw_ticket,
+            expected_operation=expected_operation,
+            expected_owner=header_owner,
+            has_header_auth=has_header_auth,
+        )
+        if not ok:
+            return False, None, 4401, reason
+        if ticket_owner is not None:
+            try:
+                rate_limiter.check_and_consume(ticket_owner)
+            except HTTPException as exc:
+                return False, None, 4429, str(exc.detail)
+        return True, ticket_owner, 1000, "ok"
+
+    if has_header_auth and header_owner is not None:
+        return True, header_owner, 1000, "ok"
+
+    if is_auth_enabled() or is_production_env():
+        return False, None, 4401, "Missing WebSocket authentication ticket."
+
+    # Intentional open dev mode ONLY when VOXORA_API_KEYS is unset and VOXORA_ENV != production
+    return True, None, 1000, "ok"
 
 
 async def read_upload_with_limit(
@@ -367,11 +740,22 @@ async def read_upload_with_limit(
 
 
 def assert_profile_ownership(meta: Dict[str, Any], caller_owner: Optional[str]) -> None:
-    """Enforce per-user profile isolation when API auth is active."""
-    if caller_owner is None:
+    """Enforce strict per-user isolation and quarantine unowned legacy profiles when auth is enabled."""
+    auth_active = is_auth_enabled() or is_production_env()
+    if not auth_active and caller_owner is None:
         return
+
+    if caller_owner is None:
+        raise HTTPException(status_code=401, detail="Authentication required.")
+
     profile_owner = meta.get("owner_id")
-    if profile_owner and profile_owner != caller_owner:
+    if not isinstance(profile_owner, str) or not profile_owner.strip():
+        raise HTTPException(
+            status_code=403,
+            detail="Access denied: unowned legacy profile is quarantined while API authentication is enabled.",
+        )
+
+    if not hmac.compare_digest(profile_owner.strip(), str(caller_owner)):
         raise HTTPException(status_code=403, detail="Access denied: profile belongs to another user.")
 
 

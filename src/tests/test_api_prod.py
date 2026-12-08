@@ -20,9 +20,10 @@ for _p in (str(_ROOT), str(_ROOT / "src")):
 import numpy as np
 import soundfile as sf
 from fastapi.testclient import TestClient
+from starlette.websockets import WebSocketDisconnect
 
 from api import app as app_module
-from api.security import rate_limiter, read_upload_with_limit
+from api.security import rate_limiter, read_upload_with_limit, ws_ticket_store
 from engine.language import GeminiTextRewriter
 from engine.profile.manager import VoiceProfileManager
 from engine.provider.omnivoice import OmniVoiceAdapter
@@ -58,6 +59,8 @@ class TestAPIProductionHardening(unittest.TestCase):
         self.env_patcher = patch.dict(os.environ, {"VOXORA_MASTER_KEY": self.master_key})
         self.env_patcher.start()
         rate_limiter.reset()
+        ws_ticket_store.reset()
+        app_module.consent_challenge_store.reset()
         with app_module._AGENT_SESSIONS_LOCK:
             app_module._AGENT_SESSIONS.clear()
 
@@ -252,51 +255,64 @@ class TestAPIProductionHardening(unittest.TestCase):
 
     def test_verify_consent_endpoint_pass_and_rejects(self):
         pid = self._register_profile()
-        ch = self.client.post("/profiles/consent-challenge", data={"subject_name": "Priya"}).json()
-        spoken_wav = _make_clean_wav(duration_s=3.0, sr=16000)
+        ch1 = self.client.post(
+            "/profiles/consent-challenge", data={"subject_name": "Priya", "profile_id": pid}
+        ).json()
+        spoken_wav = _make_clean_wav(duration_s=3.0, sr=16000, amp=0.22)
 
-        with patch("api.app.transcribe_audio_bytes", return_value={"text": ch["phrase"], "language": "english", "model": "mock"}):
+        with patch("api.app.transcribe_audio_bytes", return_value={"text": ch1["phrase"], "language": "english", "model": "mock"}):
             ok_resp = self.client.post(
                 "/profiles/verify-consent",
-                files={"file": ("consent.wav", spoken_wav, "audio/wav")},
-                data={"profile_id": pid, "expected_phrase": ch["phrase"], "challenge_id": ch["challenge_id"]},
+                files={"file": ("consent1.wav", spoken_wav, "audio/wav")},
+                data={"profile_id": pid, "expected_phrase": ch1["phrase"], "challenge_id": ch1["challenge_id"]},
             )
         self.assertEqual(ok_resp.status_code, 200, ok_resp.text)
         ok_data = ok_resp.json()
         self.assertTrue(ok_data["passed"])
         self.assertEqual(ok_data["profile_id"], pid)
-        self.assertEqual(ok_data["challenge_id"], ch["challenge_id"])
+        self.assertEqual(ok_data["challenge_id"], ch1["challenge_id"])
         self.assertGreaterEqual(ok_data["speaker_similarity"], 0.99)
 
-        # Wrong spoken phrase fails CER check
+        # Wrong spoken phrase fails CER check (distinct challenge + distinct WAV sample)
+        ch2 = self.client.post(
+            "/profiles/consent-challenge", data={"subject_name": "Priya", "profile_id": pid}
+        ).json()
+        spoken_wav_2 = _make_clean_wav(duration_s=3.1, sr=16000, amp=0.21)
         with patch("api.app.transcribe_audio_bytes", return_value={"text": "completely wrong words", "language": "english", "model": "mock"}):
             bad_txt = self.client.post(
                 "/profiles/verify-consent",
-                files={"file": ("consent.wav", spoken_wav, "audio/wav")},
-                data={"profile_id": pid, "expected_phrase": ch["phrase"]},
+                files={"file": ("consent2.wav", spoken_wav_2, "audio/wav")},
+                data={"profile_id": pid, "expected_phrase": ch2["phrase"], "challenge_id": ch2["challenge_id"]},
             )
         self.assertEqual(bad_txt.status_code, 200)
         self.assertFalse(bad_txt.json()["passed"])
         self.assertTrue(any("cer" in r.lower() for r in bad_txt.json()["reasons"]))
 
         # Impostor voice fails similarity check
-        with patch("api.app.transcribe_audio_bytes", return_value={"text": ch["phrase"], "language": "english", "model": "mock"}), \
+        ch3 = self.client.post(
+            "/profiles/consent-challenge", data={"subject_name": "Priya", "profile_id": pid}
+        ).json()
+        spoken_wav_3 = _make_clean_wav(duration_s=3.2, sr=16000, amp=0.20)
+        with patch("api.app.transcribe_audio_bytes", return_value={"text": ch3["phrase"], "language": "english", "model": "mock"}), \
              patch("api.app.compute_speaker_similarity_from_wav", return_value=0.10):
             bad_spk = self.client.post(
                 "/profiles/verify-consent",
-                files={"file": ("consent.wav", spoken_wav, "audio/wav")},
-                data={"profile_id": pid, "expected_phrase": ch["phrase"]},
+                files={"file": ("consent3.wav", spoken_wav_3, "audio/wav")},
+                data={"profile_id": pid, "expected_phrase": ch3["phrase"], "challenge_id": ch3["challenge_id"]},
             )
         self.assertEqual(bad_spk.status_code, 200)
         self.assertFalse(bad_spk.json()["passed"])
         self.assertTrue(any("similarity" in r.lower() for r in bad_spk.json()["reasons"]))
 
         # Revoked profile returns 403
+        ch4 = self.client.post(
+            "/profiles/consent-challenge", data={"subject_name": "Priya", "profile_id": pid}
+        ).json()
         self.client.post(f"/profiles/{pid}/revoke")
         rev_resp = self.client.post(
             "/profiles/verify-consent",
-            files={"file": ("consent.wav", spoken_wav, "audio/wav")},
-            data={"profile_id": pid, "expected_phrase": ch["phrase"]},
+            files={"file": ("consent4.wav", spoken_wav_3, "audio/wav")},
+            data={"profile_id": pid, "expected_phrase": ch4["phrase"], "challenge_id": ch4["challenge_id"]},
         )
         self.assertEqual(rev_resp.status_code, 403)
 
@@ -481,15 +497,24 @@ class TestAPIProductionHardening(unittest.TestCase):
         self.assertEqual(stream_rows[0]["media_type"], "audio/basic")
         self.assertEqual(stream_rows[0]["wav_base64"], stream_rows[0]["audio_base64"])
 
-        # /ws/synthesize forwards expressive params, applies postprocessing + format, and respects auth
+        # /ws/synthesize rejects unauthenticated or ?api_key= BEFORE accept() and requires short-lived ticket
         with patch.dict(os.environ, {"VOXORA_API_KEYS": "alice:ws_key"}):
             pid_auth = self._register_profile(headers={"X-API-Key": "ws_key"})
-            with self.client.websocket_connect("/ws/synthesize") as ws_unauth:
-                ev = ws_unauth.receive_json()
-                self.assertEqual(ev["event"], "error")
-                self.assertEqual(ev["status_code"], 401)
+            with self.assertRaises(WebSocketDisconnect) as ctx_unauth:
+                with self.client.websocket_connect("/ws/synthesize"):
+                    pass
+            self.assertEqual(ctx_unauth.exception.code, 4401)
 
-            with self.client.websocket_connect("/ws/synthesize?api_key=ws_key") as ws:
+            with self.assertRaises(WebSocketDisconnect) as ctx_qs:
+                with self.client.websocket_connect("/ws/synthesize?api_key=ws_key"):
+                    pass
+            self.assertEqual(ctx_qs.exception.code, 4401)
+
+            tk_resp = self.client.post("/ws/ticket", headers={"X-API-Key": "ws_key"})
+            self.assertEqual(tk_resp.status_code, 200, tk_resp.text)
+            ticket = tk_resp.json()["ticket"]
+
+            with self.client.websocket_connect(f"/ws/synthesize?ticket={ticket}") as ws:
                 ws.send_text(
                     json.dumps(
                         {

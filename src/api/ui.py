@@ -873,14 +873,24 @@ async function copyReceiptHash() {
 }
 
 async function generateConsentChallengeUI() {
+  const pid = document.getElementById('pList').value;
   const p = getSelectedProfile();
+  const box = document.getElementById('consentPhraseBox');
+  if (!pid) {
+    box.textContent = 'Select or register an active voice profile before generating a challenge.';
+    return;
+  }
   const name = document.getElementById('consentSubjectName').value.trim() || (p && p.name) || document.getElementById('pName').value.trim() || 'speaker';
   const fd = new FormData();
   fd.append('subject_name', name);
+  fd.append('profile_id', pid);
   const r = await fetch('/profiles/consent-challenge', {method: 'POST', headers: authHeaders(), body: fd});
   const data = await r.json();
+  if (!r.ok) {
+    box.textContent = 'Challenge error (' + r.status + '): ' + (data.detail || JSON.stringify(data));
+    return;
+  }
   state.activeChallenge = data;
-  const box = document.getElementById('consentPhraseBox');
   box.textContent = 'Challenge [' + (data.challenge_id || 'id') + ']: "' + (data.phrase || '') + '"';
 }
 
@@ -1152,17 +1162,39 @@ async function streamSynthesizeWS() {
   stopWsStream();
   state.wsStopRequested = false;
 
-  const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
-  const apiKey = document.getElementById('apiKey').value.trim();
-  const wsUrl = proto + '//' + location.host + '/ws/synthesize' + (apiKey ? ('?api_key=' + encodeURIComponent(apiKey)) : '');
   const ttfaEl = document.getElementById('wsTtfa');
   const progEl = document.getElementById('wsChunkProgress');
   const clauseEl = document.getElementById('wsClause');
 
   ttfaEl.className = 'pill';
   ttfaEl.textContent = 'TTFA: waiting...';
-  progEl.textContent = 'Connecting WebSocket...';
+  progEl.textContent = 'Requesting single-use WS ticket...';
   clauseEl.textContent = '';
+
+  let tkData = null;
+  try {
+    const tkResp = await fetch('/ws/ticket', {
+      method: 'POST',
+      headers: {...authHeaders(), 'Content-Type': 'application/json'},
+      body: JSON.stringify({operation: '/ws/synthesize'})
+    });
+    if (!tkResp.ok) {
+      statusEl.className = 'status-line err';
+      statusEl.textContent = 'WS Ticket Error ' + tkResp.status + ': ' + (await tkResp.text());
+      progEl.textContent = 'Ticket denied';
+      return;
+    }
+    tkData = await tkResp.json();
+  } catch (err) {
+    statusEl.className = 'status-line err';
+    statusEl.textContent = 'WS Ticket Request Failed: ' + (err && err.message ? err.message : String(err));
+    progEl.textContent = 'Ticket error';
+    return;
+  }
+
+  const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+  const wsUrl = proto + '//' + location.host + '/ws/synthesize?ticket=' + encodeURIComponent(tkData.ticket);
+  progEl.textContent = 'Connecting WebSocket...';
   document.getElementById('wsStreamBtn').disabled = true;
   document.getElementById('wsStopBtn').disabled = false;
 

@@ -2,10 +2,22 @@
 
 from __future__ import annotations
 
+import base64
+from datetime import datetime, timezone
 import gc
+import hashlib
+import hmac
 import io
-from typing import Any, Callable, Dict, Optional
+import os
+import posixpath
+from typing import Any, Callable, Dict, Iterable, Mapping, Optional, Tuple
+from urllib.parse import urlparse
 
+from cryptography import x509
+from cryptography.exceptions import InvalidSignature
+from cryptography.hazmat.primitives import hashes
+from cryptography.hazmat.primitives.asymmetric import padding
+import httpx
 import numpy as np
 import soundfile as sf
 import torch
@@ -151,3 +163,178 @@ def build_twilio_twiml(play_url: Optional[str] = None, say_fallback: Optional[st
         return f'<?xml version="1.0" encoding="UTF-8"?><Response><Play>{safe_url}</Play></Response>'
     safe_text = (say_fallback or "Hello from VOXORA.").replace("&", "&amp;").replace("<", "&lt;")
     return f'<?xml version="1.0" encoding="UTF-8"?><Response><Say>{safe_text}</Say></Response>'
+
+
+def compute_twilio_signature(
+    auth_token: str,
+    url: str,
+    params: Mapping[str, str] | Iterable[Tuple[str, str]] = (),
+) -> str:
+    """Compute Base64 HMAC-SHA1 signature per Twilio webhook validation spec."""
+    items = list(params.items()) if isinstance(params, Mapping) else list(params)
+    payload = url + "".join(f"{k}{v}" for k, v in sorted(items, key=lambda kv: (kv[0], kv[1])))
+    digest = hmac.new(auth_token.encode("utf-8"), payload.encode("utf-8"), hashlib.sha1).digest()
+    return base64.b64encode(digest).decode("ascii")
+
+
+def verify_twilio_signature(
+    *,
+    auth_token: str,
+    url: str,
+    provided_signature: Optional[str],
+    form_params: Mapping[str, str] | Iterable[Tuple[str, str]] = (),
+    raw_body: Optional[bytes] = None,
+    body_sha256_param: Optional[str] = None,
+) -> Tuple[bool, str]:
+    """Verify Twilio X-Twilio-Signature header (plus optional bodySHA256 for JSON webhooks)."""
+    if not auth_token or not provided_signature:
+        return False, "Missing Twilio auth token or X-Twilio-Signature header."
+    if body_sha256_param is not None and raw_body is not None:
+        actual_hash = hashlib.sha256(raw_body).hexdigest()
+        if not hmac.compare_digest(actual_hash.lower(), body_sha256_param.strip().lower()):
+            return False, "Twilio bodySHA256 digest mismatch."
+    expected = compute_twilio_signature(auth_token, url, form_params)
+    if not hmac.compare_digest(expected, provided_signature.strip()):
+        return False, "Invalid X-Twilio-Signature."
+    return True, "ok"
+
+
+_ALEXA_CERT_CACHE: Dict[str, bytes] = {}
+
+
+def validate_alexa_cert_chain_url(cert_url: Optional[str]) -> Tuple[bool, str]:
+    """Validate Alexa SignatureCertChainUrl host, scheme, port, and normalized /echo.api/ path."""
+    if not cert_url or not cert_url.strip():
+        return False, "Missing SignatureCertChainUrl header."
+    parsed = urlparse(cert_url.strip())
+    if parsed.scheme.lower() != "https":
+        return False, "SignatureCertChainUrl must use https."
+    if (parsed.hostname or "").lower() != "s3.amazonaws.com":
+        return False, "SignatureCertChainUrl hostname must be s3.amazonaws.com."
+    if parsed.port is not None and parsed.port != 443:
+        return False, "SignatureCertChainUrl port must be 443 if specified."
+    norm_path = posixpath.normpath(parsed.path or "")
+    if not (norm_path == "/echo.api" or norm_path.startswith("/echo.api/")):
+        return False, "SignatureCertChainUrl path must begin with /echo.api/."
+    return True, "ok"
+
+
+def fetch_alexa_signing_cert_pem(cert_url: str) -> bytes:
+    """Download and cache Alexa X.509 signing certificate chain PEM."""
+    cached = _ALEXA_CERT_CACHE.get(cert_url)
+    if cached is not None:
+        return cached
+    resp = httpx.get(cert_url, timeout=5.0, follow_redirects=False)
+    resp.raise_for_status()
+    pem = resp.content
+    _ALEXA_CERT_CACHE[cert_url] = pem
+    return pem
+
+
+def _parse_iso_utc(raw_ts: Any) -> Optional[datetime]:
+    if not isinstance(raw_ts, str) or not raw_ts.strip():
+        return None
+    ts = raw_ts.strip()
+    if ts.endswith("Z"):
+        ts = ts[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(ts)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
+def verify_alexa_request(
+    *,
+    raw_body: bytes,
+    payload: Dict[str, Any],
+    headers: Mapping[str, str],
+    expected_skill_id: Optional[str] = None,
+    max_timestamp_skew_s: float = 150.0,
+    cert_fetcher: Optional[Callable[[str], bytes]] = None,
+) -> Tuple[bool, str]:
+    """Verify Alexa Custom Skill request per Amazon signing, cert SAN, timestamp, and skill ID rules."""
+    low_headers = {k.lower(): v for k, v in headers.items()}
+    cert_url = low_headers.get("signaturecertchainurl")
+    ok_url, url_reason = validate_alexa_cert_chain_url(cert_url)
+    if not ok_url:
+        return False, url_reason
+
+    sig_256 = (low_headers.get("signature-256") or "").strip()
+    sig_sha1 = (low_headers.get("signature") or "").strip()
+    if sig_256:
+        raw_sig_b64 = sig_256
+        hash_alg: Any = hashes.SHA256()
+    elif sig_sha1:
+        raw_sig_b64 = sig_sha1
+        hash_alg = hashes.SHA1()
+    else:
+        return False, "Missing Alexa Signature / Signature-256 header."
+
+    try:
+        sig_bytes = base64.b64decode(raw_sig_b64, validate=True)
+    except Exception:
+        return False, "Invalid Base64 in Alexa Signature header."
+
+    req_block = payload.get("request") if isinstance(payload, dict) else None
+    req_ts = _parse_iso_utc((req_block or {}).get("timestamp") if isinstance(req_block, dict) else None)
+    if req_ts is None:
+        return False, "Missing or invalid Alexa request.timestamp."
+    now = datetime.now(timezone.utc)
+    if abs((now - req_ts).total_seconds()) > max_timestamp_skew_s:
+        return False, f"Alexa request timestamp outside +/-{int(max_timestamp_skew_s)}s anti-replay window."
+
+    if expected_skill_id:
+        sess_app = ((payload.get("session") or {}).get("application") or {}).get("applicationId")
+        ctx_app = (((payload.get("context") or {}).get("System") or {}).get("application") or {}).get("applicationId")
+        actual_app = sess_app or ctx_app
+        if actual_app != expected_skill_id:
+            return False, "Alexa applicationId does not match configured VOXORA_ALEXA_SKILL_ID."
+
+    pem_override = os.getenv("VOXORA_ALEXA_CERT_PEM", "").strip()
+    if pem_override:
+        cert_pem = pem_override.encode("utf-8")
+    else:
+        fetcher = cert_fetcher or fetch_alexa_signing_cert_pem
+        try:
+            cert_pem = fetcher(cert_url or "")
+        except Exception as exc:
+            return False, f"Failed to retrieve Alexa signing certificate: {exc}"
+
+    try:
+        cert = x509.load_pem_x509_certificate(cert_pem)
+    except Exception as exc:
+        return False, f"Invalid Alexa X.509 signing certificate: {exc}"
+
+    not_before = (
+        cert.not_valid_before_utc
+        if hasattr(cert, "not_valid_before_utc")
+        else cert.not_valid_before.replace(tzinfo=timezone.utc)
+    )
+    not_after = (
+        cert.not_valid_after_utc
+        if hasattr(cert, "not_valid_after_utc")
+        else cert.not_valid_after.replace(tzinfo=timezone.utc)
+    )
+    if not (not_before <= now <= not_after):
+        return False, "Alexa signing certificate is expired or not yet valid."
+
+    try:
+        san_ext = cert.extensions.get_extension_for_oid(x509.ExtensionOID.SUBJECT_ALTERNATIVE_NAME)
+        dns_names = [n.lower() for n in san_ext.value.get_values_for_type(x509.DNSName)]
+    except Exception:
+        dns_names = []
+    if "echo-api.amazon.com" not in dns_names:
+        return False, "Alexa certificate SAN does not include echo-api.amazon.com."
+
+    try:
+        pub_key = cert.public_key()
+        pub_key.verify(sig_bytes, raw_body, padding.PKCS1v15(), hash_alg)
+    except InvalidSignature:
+        return False, "Alexa request signature verification failed."
+    except Exception as exc:
+        return False, f"Alexa signature verification error: {exc}"
+
+    return True, "ok"

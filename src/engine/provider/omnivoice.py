@@ -1,4 +1,7 @@
 import hashlib
+import os
+from pathlib import Path
+import threading
 from typing import Any, Dict, Iterator, List, Optional, Tuple
 
 import numpy as np
@@ -37,17 +40,20 @@ class OmniVoiceAdapter(VoiceProvider):
         self.emotion_controller = EmotionController()
         self.model = None
         self.tokenizer = None
+        self._cache_lock = threading.Lock()
         self._prompt_cache: Dict[Tuple[Any, ...], Any] = {}
 
     def invalidate_prompt(self, profile_id: str) -> None:
         """Invalidate cached voice-clone prompts for a revoked or updated profile."""
-        keys = [k for k in self._prompt_cache if k[0] == profile_id]
-        for k in keys:
-            self._prompt_cache.pop(k, None)
+        with self._cache_lock:
+            keys = [k for k in self._prompt_cache if k[0] == profile_id]
+            for k in keys:
+                self._prompt_cache.pop(k, None)
 
     def clear_prompt_cache(self) -> None:
         """Clear all cached voice-clone prompts."""
-        self._prompt_cache.clear()
+        with self._cache_lock:
+            self._prompt_cache.clear()
 
     def preload(self, model_path: str = "models/OmniVoice") -> None:
         """Preload OmniVoice onto CUDA upfront to eliminate first-request cold start (T4.3)."""
@@ -237,9 +243,22 @@ class OmniVoiceAdapter(VoiceProvider):
         use_pacing = bool(p.get("pacing", True))
         use_watermark = bool(p.get("watermark", False))
         profile_id = voice_profile.get("profile_id")
+        cancel_event = p.get("_cancel_event")
 
         total = len(planned_chunks)
         for idx, seg in enumerate(planned_chunks):
+            if cancel_event is not None and cancel_event.is_set():
+                raise InvalidInputError("Streaming synthesis cancelled.")
+            if profile_manager is not None and profile_id:
+                try:
+                    live_meta = profile_manager.get_profile(profile_id)
+                except ValueError as exc:
+                    self.invalidate_prompt(profile_id)
+                    raise ConsentRevokedError(f"Voice profile {profile_id} no longer exists.") from exc
+                if not VoiceProfileManager.is_authorized(live_meta):
+                    self.invalidate_prompt(profile_id)
+                    raise ConsentRevokedError(f"Voice profile {profile_id} consent has been revoked.")
+
             model_loaded = self.model is not None
             if not self.resource_monitor.is_gpu_available(model_loaded=model_loaded):
                 raise ResourceExhaustedError("GPU resources insufficient during streaming synthesis.")
@@ -343,6 +362,18 @@ class OmniVoiceAdapter(VoiceProvider):
             raise ConsentRevokedError("Voice profile consent has been revoked.")
 
         profile_id = voice_profile.get("profile_id")
+        if profile_manager is not None and profile_id:
+            try:
+                live_meta = profile_manager.get_profile(profile_id)
+            except ValueError as exc:
+                self.invalidate_prompt(profile_id)
+                raise ConsentRevokedError(f"Voice profile {profile_id} no longer exists.") from exc
+            if not VoiceProfileManager.is_authorized(live_meta):
+                self.invalidate_prompt(profile_id)
+                raise ConsentRevokedError("Voice profile authorization failed or has been revoked.")
+            if live_meta.get("third_party") and live_meta.get("spoken_consent_verified") is False:
+                raise ConsentRevokedError("Third-party voice profile consent verification revoked.")
+
         if profile_id:
             cache_key: Optional[Tuple[Any, ...]] = (
                 (profile_id, self.MODEL_VERSION, cache_tag)
@@ -351,15 +382,24 @@ class OmniVoiceAdapter(VoiceProvider):
             )
         else:
             cache_key = None
-        prompt = self._prompt_cache.get(cache_key) if cache_key else None
+        with self._cache_lock:
+            prompt = self._prompt_cache.get(cache_key) if cache_key else None
 
         ref_audio = None
         if prompt is None:
-            ref_audio = (
-                ref_audio_override
-                if ref_audio_override is not None
-                else self._resolve_reference_audio(voice_profile, profile_manager)
-            )
+            if ref_audio_override is not None:
+                if isinstance(ref_audio_override, (str, os.PathLike)):
+                    ov_path = Path(ref_audio_override)
+                    if ov_path.is_symlink() or not ov_path.is_file():
+                        raise InvalidInputError("Invalid or symlinked emotion reference audio path.")
+                    if profile_manager is not None:
+                        base_dir = Path(profile_manager.storage_dir).resolve(strict=False)
+                        resolved_ov = ov_path.resolve(strict=False)
+                        if base_dir not in resolved_ov.parents:
+                            raise InvalidInputError("Emotion reference audio path escapes profile storage.")
+                ref_audio = ref_audio_override
+            else:
+                ref_audio = self._resolve_reference_audio(voice_profile, profile_manager)
 
         target_language = language or voice_profile.get("language", "English")
         model_path = voice_profile.get("model_path", "models/OmniVoice")
@@ -389,7 +429,14 @@ class OmniVoiceAdapter(VoiceProvider):
                     if not had_asr_pipe and getattr(self.model, "_asr_pipe", None) is not None:
                         self.model._asr_pipe = None
                     if cache_key is not None:
-                        self._prompt_cache[cache_key] = prompt
+                        with self._cache_lock:
+                            self._prompt_cache[cache_key] = prompt
+
+                if profile_manager is not None and profile_id:
+                    live_meta_pre_gen = profile_manager.get_profile(profile_id)
+                    if not VoiceProfileManager.is_authorized(live_meta_pre_gen):
+                        self.invalidate_prompt(profile_id)
+                        raise ConsentRevokedError("Voice profile revoked prior to generation.")
 
                 gen_kwargs: Dict[str, Any] = {
                     "text": text,
