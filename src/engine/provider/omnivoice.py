@@ -5,7 +5,9 @@ import numpy as np
 import torch
 
 from engine.audio.contract import AudioContract
-from engine.emotion.controller import plan_expressive_controls
+from engine.audio.formats import normalize_loudness
+from engine.audio.watermark import embed_watermark
+from engine.emotion.controller import EmotionController
 from engine.exceptions.errors import (
     ConsentRevokedError,
     InvalidInputError,
@@ -17,7 +19,11 @@ from engine.language.registry import get_language_info
 from engine.monitor.resource import ResourceMonitor
 from engine.profile.manager import VoiceProfileManager
 from engine.provider.base import VoiceProvider
-from engine.provider.streaming import crossfade_wav_chunks, split_text_for_streaming
+from engine.provider.streaming import (
+    append_silence_wav,
+    crossfade_wav_chunks,
+    plan_streaming_chunks,
+)
 
 
 class OmniVoiceAdapter(VoiceProvider):
@@ -28,9 +34,10 @@ class OmniVoiceAdapter(VoiceProvider):
     def __init__(self):
         super().__init__()
         self.resource_monitor = ResourceMonitor()
+        self.emotion_controller = EmotionController()
         self.model = None
         self.tokenizer = None
-        self._prompt_cache: Dict[Tuple[str, str], Any] = {}
+        self._prompt_cache: Dict[Tuple[Any, ...], Any] = {}
 
     def invalidate_prompt(self, profile_id: str) -> None:
         """Invalidate cached voice-clone prompts for a revoked or updated profile."""
@@ -60,13 +67,23 @@ class OmniVoiceAdapter(VoiceProvider):
 
     @staticmethod
     def _prepare_text_and_controls(
-        text: str, voice_profile: Dict[str, Any], params: Dict[str, Any]
+        text: str,
+        voice_profile: Dict[str, Any],
+        params: Dict[str, Any],
+        *,
+        allow_emotion_param: bool = False,
+        controller: Optional[EmotionController] = None,
     ) -> Tuple[str, Dict[str, Any]]:
         lang_code = params.get("language") or voice_profile.get("language") or "en"
         lang_info = get_language_info(str(lang_code))
         target_text = text
         if params.get("normalize_text"):
-            target_text, _ = preprocess_for_synthesis(text, language=lang_info["code"], normalize=True)
+            target_text, _ = preprocess_for_synthesis(
+                text,
+                language=lang_info["code"],
+                normalize=True,
+                custom_lexicon=params.get("custom_lexicon"),
+            )
 
         extra: Dict[str, Any] = {}
         ov_lang = lang_info.get("omnivoice_name")
@@ -75,20 +92,31 @@ class OmniVoiceAdapter(VoiceProvider):
         elif lang_info["code"] == "ta-en":
             extra["language"] = "Tamil"
 
+        ctrl = controller or EmotionController()
         speed_ratio = params.get("speed_ratio")
-        emo_req = params.get("expressive_emotion")
-        if speed_ratio is not None or emo_req or params.get("auto_sentiment"):
-            if speed_ratio is not None and (float(speed_ratio) < 0.5 or float(speed_ratio) > 2.0):
-                raise InvalidInputError("speed_ratio must be between 0.5 and 2.0.")
-            plan = plan_expressive_controls(
+        if allow_emotion_param and speed_ratio is None and params.get("speed") is not None:
+            speed_ratio = params.get("speed")
+        emo_req = (
+            params.get("emotion") if params.get("emotion") is not None else params.get("expressive_emotion")
+        ) if allow_emotion_param else params.get("expressive_emotion")
+        auto_sentiment = bool(params.get("auto_sentiment", False))
+        emotion_refs = voice_profile.get("emotion_refs")
+
+        if speed_ratio is not None or emo_req or auto_sentiment:
+            plan = ctrl.plan(
                 target_text,
                 requested_emotion=emo_req,
-                requested_speed=float(speed_ratio) if speed_ratio is not None else None,
-                auto_sentiment=bool(params.get("auto_sentiment", False)),
+                requested_speed=speed_ratio,
+                auto_sentiment=auto_sentiment,
+                available_emotion_refs=emotion_refs if isinstance(emotion_refs, dict) else None,
+                strict=True,
             )
             extra["speed"] = plan.speed_factor
+            extra["emotion"] = plan.emotion
             if plan.omnivoice_instruct:
                 extra["instruct"] = plan.omnivoice_instruct
+            if plan.uses_emotion_reference and isinstance(emotion_refs, dict) and plan.emotion in emotion_refs:
+                extra["emotion_ref_audio"] = emotion_refs[plan.emotion]
         return target_text, extra
 
     def synthesize(
@@ -108,12 +136,28 @@ class OmniVoiceAdapter(VoiceProvider):
         if unsupported_params:
             raise InvalidInputError(f"Unsupported parameters for OmniVoiceAdapter: {unsupported_params}")
 
-        target_text, extra = self._prepare_text_and_controls(text, voice_profile, params)
+        target_text, extra = self._prepare_text_and_controls(
+            text,
+            voice_profile,
+            params,
+            allow_emotion_param=False,
+            controller=self.emotion_controller,
+        )
         run_kwargs: Dict[str, Any] = {}
         if profile_manager is not None:
             run_kwargs["profile_manager"] = profile_manager
-        if params.get("language") or params.get("speed_ratio") is not None or params.get("expressive_emotion"):
-            run_kwargs.update(extra)
+        if (
+            params.get("language")
+            or params.get("speed_ratio") is not None
+            or params.get("expressive_emotion")
+            or params.get("auto_sentiment")
+        ):
+            for key in ("language", "speed", "instruct"):
+                if key in extra:
+                    run_kwargs[key] = extra[key]
+            if "emotion_ref_audio" in extra:
+                run_kwargs["ref_audio_override"] = extra["emotion_ref_audio"]
+                run_kwargs["cache_tag"] = extra.get("emotion")
 
         # 3. Resource check and OOM recovery
         try:
@@ -153,22 +197,84 @@ class OmniVoiceAdapter(VoiceProvider):
         if len(text) > max_chars:
             raise InvalidInputError(f"Input text exceeds maximum {max_chars} characters")
 
-        target_text, extra = self._prepare_text_and_controls(text, voice_profile, p)
-        clauses = split_text_for_streaming(target_text)
-        total = len(clauses)
-        for idx, clause in enumerate(clauses):
+        target_text, extra = self._prepare_text_and_controls(
+            text,
+            voice_profile,
+            p,
+            allow_emotion_param=True,
+            controller=self.emotion_controller,
+        )
+        planned_chunks = plan_streaming_chunks(
+            target_text,
+            first_chunk_max_chars=int(p.get("first_chunk_max_chars", 90)),
+            max_chunk_chars=int(p.get("max_chunk_chars", 220)),
+            sentence_pause_ms=float(p.get("sentence_pause_ms", 160.0)),
+            clause_pause_ms=float(p.get("clause_pause_ms", 80.0)),
+        )
+        if not planned_chunks:
+            raise InvalidInputError("Input text must be non-empty")
+
+        explicit_emo = p.get("emotion") if p.get("emotion") is not None else p.get("expressive_emotion")
+        speed_req = p.get("speed_ratio") if p.get("speed_ratio") is not None else p.get("speed")
+        auto_sentiment = bool(p.get("auto_sentiment", False))
+        emotion_refs = voice_profile.get("emotion_refs") if isinstance(voice_profile.get("emotion_refs"), dict) else None
+        controls_active = bool(speed_req is not None or explicit_emo or auto_sentiment)
+        clause_plans = (
+            self.emotion_controller.plan_clauses(
+                [c.text for c in planned_chunks],
+                requested_emotion=explicit_emo,
+                requested_speed=speed_req,
+                auto_sentiment=auto_sentiment,
+                available_emotion_refs=emotion_refs,
+                strict=True,
+            )
+            if controls_active
+            else None
+        )
+
+        use_loudness = bool(p.get("normalize_loudness", False))
+        target_dbfs = float(p.get("target_dbfs", -18.0))
+        use_pacing = bool(p.get("pacing", True))
+        use_watermark = bool(p.get("watermark", False))
+        profile_id = voice_profile.get("profile_id")
+
+        total = len(planned_chunks)
+        for idx, seg in enumerate(planned_chunks):
             model_loaded = self.model is not None
             if not self.resource_monitor.is_gpu_available(model_loaded=model_loaded):
                 raise ResourceExhaustedError("GPU resources insufficient during streaming synthesis.")
+
+            chunk_speed = extra.get("speed")
+            chunk_instruct = extra.get("instruct")
+            chunk_ref_override = None
+            chunk_cache_tag = None
+            if clause_plans is not None:
+                c_plan = clause_plans[idx]
+                chunk_speed = c_plan.speed_factor
+                chunk_instruct = c_plan.omnivoice_instruct
+                if c_plan.uses_emotion_reference and emotion_refs and c_plan.emotion in emotion_refs:
+                    chunk_ref_override = emotion_refs[c_plan.emotion]
+                    chunk_cache_tag = c_plan.emotion
+
             chunk_wav = self._run_inference(
-                clause,
+                seg.text,
                 voice_profile,
                 profile_manager=profile_manager,
                 language=extra.get("language"),
-                speed=extra.get("speed"),
-                instruct=extra.get("instruct"),
+                speed=chunk_speed,
+                instruct=chunk_instruct,
+                ref_audio_override=chunk_ref_override,
+                cache_tag=chunk_cache_tag,
             )
-            yield idx, total, chunk_wav, clause
+            if use_loudness:
+                chunk_wav = normalize_loudness(chunk_wav, target_dbfs=target_dbfs)
+            if use_pacing and seg.pause_after_ms > 0.0:
+                chunk_wav = append_silence_wav(chunk_wav, seg.pause_after_ms)
+            if use_watermark:
+                chunk_wav, _ = embed_watermark(
+                    chunk_wav, profile_id=profile_id, model_version=self.MODEL_VERSION
+                )
+            yield idx, total, chunk_wav, seg.text
 
     def synthesize_long(
         self,
@@ -179,10 +285,29 @@ class OmniVoiceAdapter(VoiceProvider):
         max_chars: int = 2000,
     ) -> bytes:
         """Synthesize up to 2,000 characters by chunking + crossfading safely inside 6 GB VRAM (T4.4)."""
-        chunks = [chunk_wav for _, _, chunk_wav, _ in self.synthesize_stream(
-            text, voice_profile, params=params, profile_manager=profile_manager, max_chars=max_chars
-        )]
-        return crossfade_wav_chunks(chunks, crossfade_ms=40.0)
+        p = dict(params or {})
+        stream_params = dict(p)
+        stream_params["watermark"] = False
+        chunks = [
+            chunk_wav
+            for _, _, chunk_wav, _ in self.synthesize_stream(
+                text,
+                voice_profile,
+                params=stream_params,
+                profile_manager=profile_manager,
+                max_chars=max_chars,
+            )
+        ]
+        combined = crossfade_wav_chunks(chunks, crossfade_ms=float(p.get("crossfade_ms", 40.0)))
+        if p.get("normalize_loudness"):
+            combined = normalize_loudness(combined, target_dbfs=float(p.get("target_dbfs", -18.0)))
+        if p.get("watermark"):
+            combined, _ = embed_watermark(
+                combined,
+                profile_id=voice_profile.get("profile_id"),
+                model_version=self.MODEL_VERSION,
+            )
+        return combined
 
     def _resolve_reference_audio(
         self,
@@ -208,6 +333,8 @@ class OmniVoiceAdapter(VoiceProvider):
         language: Optional[str] = None,
         speed: Optional[float] = None,
         instruct: Optional[str] = None,
+        ref_audio_override: Optional[Any] = None,
+        cache_tag: Optional[str] = None,
     ) -> bytes:
         """Run actual inference on OmniVoice model."""
         if not VoiceProfileManager.is_authorized(voice_profile):
@@ -216,12 +343,23 @@ class OmniVoiceAdapter(VoiceProvider):
             raise ConsentRevokedError("Voice profile consent has been revoked.")
 
         profile_id = voice_profile.get("profile_id")
-        cache_key = (profile_id, self.MODEL_VERSION) if profile_id else None
+        if profile_id:
+            cache_key: Optional[Tuple[Any, ...]] = (
+                (profile_id, self.MODEL_VERSION, cache_tag)
+                if cache_tag
+                else (profile_id, self.MODEL_VERSION)
+            )
+        else:
+            cache_key = None
         prompt = self._prompt_cache.get(cache_key) if cache_key else None
 
         ref_audio = None
         if prompt is None:
-            ref_audio = self._resolve_reference_audio(voice_profile, profile_manager)
+            ref_audio = (
+                ref_audio_override
+                if ref_audio_override is not None
+                else self._resolve_reference_audio(voice_profile, profile_manager)
+            )
 
         target_language = language or voice_profile.get("language", "English")
         model_path = voice_profile.get("model_path", "models/OmniVoice")

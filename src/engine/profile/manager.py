@@ -18,6 +18,7 @@ import soundfile as sf
 import torch
 
 from engine.audio.qc import check_enrollment_quality, compute_audio_qc
+from engine.audio.validation import WAV_FORMAT_IEEE_FLOAT, WAV_FORMAT_PCM, validate_wav_bytes
 from engine.exceptions.errors import (
     ConsentError,
     ConsentRevokedError,
@@ -155,6 +156,12 @@ class VoiceProfileManager:
 
         if not raw_bytes:
             raise InvalidInputError("Reference audio payload is empty.")
+
+        if raw_bytes[:4] == b"RIFF":
+            validate_wav_bytes(
+                raw_bytes,
+                allowed_formats=(WAV_FORMAT_PCM, WAV_FORMAT_IEEE_FLOAT),
+            )
 
         try:
             data, sample_rate = sf.read(io.BytesIO(raw_bytes), dtype="float32")

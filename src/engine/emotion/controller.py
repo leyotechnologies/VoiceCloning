@@ -3,11 +3,23 @@
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass
-from typing import Any, Dict, Optional
+import math
+from typing import Any, Dict, List, Optional
 
 import numpy as np
 
+from engine.exceptions.errors import InvalidInputError
+
 SUPPORTED_EMOTIONS = ("neutral", "happy", "sad", "angry", "calm", "whisper")
+
+DEFAULT_EMOTION_SPEEDS: Dict[str, float] = {
+    "neutral": 1.0,
+    "happy": 1.08,
+    "sad": 0.90,
+    "angry": 1.12,
+    "calm": 0.92,
+    "whisper": 0.95,
+}
 
 _LEXICON = {
     "happy": ("happy", "great", "awesome", "wonderful", "congrats", "celebrate", "joy", "excited", "மகிழ்ச்சி", "சந்தோஷம்", "நல்ல"),
@@ -70,15 +82,7 @@ def plan_expressive_controls(
         emo = analyze_text_sentiment(text) if auto_sentiment else "neutral"
         source = "sentiment" if auto_sentiment else "default"
 
-    default_speeds = {
-        "neutral": 1.0,
-        "happy": 1.08,
-        "sad": 0.90,
-        "angry": 1.12,
-        "calm": 0.92,
-        "whisper": 0.95,
-    }
-    speed_factor = float(requested_speed) if requested_speed is not None else default_speeds.get(emo, 1.0)
+    speed_factor = float(requested_speed) if requested_speed is not None else DEFAULT_EMOTION_SPEEDS.get(emo, 1.0)
     speed_factor = min(2.0, max(0.5, speed_factor))
 
     # Native OmniVoice v0.2.1 instruct only supports 'whisper' for expressive style
@@ -92,3 +96,98 @@ def plan_expressive_controls(
         source=source,
         uses_emotion_reference=has_ref,
     )
+
+
+class EmotionController:
+    """Validates expressive controls and plans speed/instruct/reference execution."""
+
+    supported_emotions = SUPPORTED_EMOTIONS
+    default_speeds = DEFAULT_EMOTION_SPEEDS
+
+    def validate_emotion(self, emotion: Optional[str]) -> Optional[str]:
+        """Validate and normalize an emotion label, or return None if unset."""
+        if emotion is None:
+            return None
+        if not isinstance(emotion, str):
+            raise InvalidInputError(f"emotion must be a string; got {type(emotion).__name__}.")
+        cleaned = emotion.strip().lower()
+        if not cleaned:
+            return None
+        if cleaned not in self.supported_emotions:
+            raise InvalidInputError(
+                f"Unsupported emotion '{emotion}'. Supported emotions: {list(self.supported_emotions)}."
+            )
+        return cleaned
+
+    def validate_speed(self, speed_ratio: Optional[Any]) -> Optional[float]:
+        """Validate speed_ratio within [0.5, 2.0]."""
+        if speed_ratio is None:
+            return None
+        try:
+            val = float(speed_ratio)
+        except (TypeError, ValueError) as exc:
+            raise InvalidInputError(f"speed_ratio must be numeric; got {speed_ratio!r}.") from exc
+        if not math.isfinite(val) or val < 0.5 or val > 2.0:
+            raise InvalidInputError("speed_ratio must be between 0.5 and 2.0.")
+        return val
+
+    def analyze_sentiment(self, text: str) -> str:
+        return analyze_text_sentiment(text)
+
+    def estimate_acoustic_arousal(self, mono: np.ndarray, sample_rate: int) -> Dict[str, Any]:
+        return estimate_audio_emotion_features(mono, sample_rate)
+
+    def plan(
+        self,
+        text: str,
+        *,
+        requested_emotion: Optional[str] = None,
+        requested_speed: Optional[Any] = None,
+        auto_sentiment: bool = False,
+        available_emotion_refs: Optional[Dict[str, Any]] = None,
+        strict: bool = True,
+    ) -> EmotionPlan:
+        """Build an EmotionPlan with optional strict validation of emotion and speed_ratio."""
+        if strict:
+            emo = self.validate_emotion(requested_emotion)
+            speed = self.validate_speed(requested_speed)
+        else:
+            emo = (requested_emotion or "").strip().lower() or None
+            speed = float(requested_speed) if requested_speed is not None else None
+
+        return plan_expressive_controls(
+            text,
+            requested_emotion=emo,
+            requested_speed=speed,
+            auto_sentiment=auto_sentiment,
+            available_emotion_refs=available_emotion_refs,
+        )
+
+    def plan_clauses(
+        self,
+        clauses: List[str],
+        *,
+        requested_emotion: Optional[str] = None,
+        requested_speed: Optional[Any] = None,
+        auto_sentiment: bool = False,
+        available_emotion_refs: Optional[Dict[str, Any]] = None,
+        strict: bool = True,
+    ) -> List[EmotionPlan]:
+        """Plan expressive controls per streaming clause (supports per-clause auto_sentiment)."""
+        if strict:
+            emo = self.validate_emotion(requested_emotion)
+            speed = self.validate_speed(requested_speed)
+        else:
+            emo = (requested_emotion or "").strip().lower() or None
+            speed = float(requested_speed) if requested_speed is not None else None
+
+        return [
+            plan_expressive_controls(
+                clause,
+                requested_emotion=emo,
+                requested_speed=speed,
+                auto_sentiment=auto_sentiment and emo is None,
+                available_emotion_refs=available_emotion_refs,
+            )
+            for clause in clauses
+        ]
