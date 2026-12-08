@@ -43,3 +43,98 @@ Welcome to **VOXORA**, a privacy-first local voice cloning assistant for **Tamil
 
 ## 3. Running Blind Listening Evaluations (`/listening-test`)
 Share `http://127.0.0.1:8000/listening-test` with listeners on your local network to score generated audio (`MOS` 1–5, `SMOS` 1–5, blind `A/B` choice) and download CSV results at `/listening-test/export` for `evaluation/analyze_listening.py`.
+
+---
+
+## 4. Using the `voxora` CLI (`src/voxora_cli.py`)
+
+Install the CLI entrypoint locally without re-installing pinned packages:
+```powershell
+pip install --no-deps --no-build-isolation -e .
+```
+*(Or invoke `python src/voxora_cli.py <command>` directly with `PYTHONPATH=src`.)*
+
+### Server & Diagnostics
+- `voxora keygen` — print a fresh 32-byte AES-256 `VOXORA_MASTER_KEY=...` (`--raw` for key only).
+- `voxora doctor [--strict] [--json]` — inspect Python version, packages, `ffmpeg`, CUDA GPU VRAM, `VOXORA_MASTER_KEY`, and `models/OmniVoice` availability.
+- `voxora serve [--host 127.0.0.1] [--port 8000] [--preload]` — launch FastAPI via Uvicorn (`--preload` sets `VOXORA_PRELOAD_MODEL=1`).
+- `voxora health [--ready] [--url URL] [--json]` — query `GET /health` (and `GET /ready` with `--ready`).
+
+### Profile Management & Spoken Consent
+```powershell
+voxora profile create --file ref.wav --name "Speaker" --subject-type self --scope tts_synthesis,voice_agent
+voxora profile list -q Speaker
+voxora profile get <profile_id>
+voxora profile update <profile_id> --name "Renamed" --active
+voxora profile export <profile_id> --out profile_export.json
+voxora profile consent-challenge --name "Speaker"
+voxora profile verify-consent <profile_id> --file spoken.wav --phrase "<challenge-phrase>"
+voxora profile revoke <profile_id>
+voxora profile delete <profile_id>
+```
+
+### Synthesis, Batch, Rewrite & Watermark Verification
+```powershell
+# Standard or long/expressive synthesis
+voxora clone --profile <profile_id> --text "Hello world" --out out.wav
+voxora clone --profile <profile_id> --text "Vanakkam Rs. 500" --language ta-en --normalize-text --speed 1.1 --normalize-loudness --out out.wav
+voxora clone --profile <profile_id> --text "First sentence. Second sentence." --stream --out streamed.wav
+
+# Batch synthesis from CLI lines or UTF-8 text file
+voxora batch --profile <profile_id> --lines "Line one" "Line two" --out-dir outputs/batch
+
+# Register rewriting
+voxora rewrite --text "வணக்கம்" --language ta --register casual
+
+# Watermark check (via API or offline with --local)
+voxora watermark-check out.wav
+voxora watermark-check out.wav --local
+```
+
+---
+
+## 5. Using the Python SDK (`src/voxora_client.py`)
+
+Both synchronous (`VoxoraClient`) and asynchronous (`AsyncVoxoraClient`) clients share identical method names:
+
+```python
+import asyncio
+from voxora_client import AsyncVoxoraClient, VoxoraClient
+
+# Synchronous usage
+with VoxoraClient(base_url="http://127.0.0.1:8000", api_key="your-key") as client:
+    health = client.health()
+    ready = client.ready()
+    prof = client.create_profile("ref.wav", "Speaker", scope=("tts_synthesis", "voice_agent"))
+    pid = prof["profile_id"]
+
+    # Stream NDJSON audio chunks
+    chunks = list(client.synthesize_stream("Sentence one. Sentence two.", pid))
+
+    # Batch synthesis
+    batch = client.synthesize_batch(pid, lines=["Line 1", "Line 2"])
+
+    # Multi-turn voice agent turn
+    turn = client.agent_chat(pid, "வணக்கம்", target_language="ta-en", register="casual")
+
+    # Verify watermark
+    wm = client.verify_watermark(client.synthesize("Check watermark.", pid).audio_bytes)
+
+# Asynchronous usage
+async def main():
+    async with AsyncVoxoraClient(base_url="http://127.0.0.1:8000", api_key="your-key") as client:
+        res = await client.synthesize_long("Async synthesis.", pid, language="en", speed_ratio=1.0)
+        res.save("async_out.wav")
+```
+
+---
+
+## 6. Running with Docker & Docker Compose
+
+1. Create `.env` from `.env.example` and populate `VOXORA_MASTER_KEY` (generated via `voxora keygen` or `python scripts/gen_key.py`). For `VOXORA_ENV=production`, also set `VOXORA_API_KEYS`.
+2. Start the container:
+   ```bash
+   docker compose up --build -d
+   ```
+   The image is built on `python:3.11-slim` with `libsndfile1` and `ffmpeg`, runs as the non-root `voxora` user, mounts `./storage:/app/storage` and `./models:/app/models`, and runs a `HEALTHCHECK` against `http://127.0.0.1:8000/health`.
+3. For NVIDIA GPU containers, pass `VOXORA_DOCKER_REQS=requirements.txt` and `VOXORA_DOCKER_PIP_INDEX=https://download.pytorch.org/whl/cu128` and uncomment the `deploy.resources.reservations.devices` NVIDIA block in `docker-compose.yml`.

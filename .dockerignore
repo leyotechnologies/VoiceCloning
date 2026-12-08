@@ -1,0 +1,36 @@
+# Version control and CI metadata
+.git/
+.github/
+.gitignore
+.pre-commit-config.yaml
+.claude/
+
+# Python virtualenvs and caches
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.ruff_cache/
+*.egg-info/
+
+# Local secrets, runtime state, and large media/model blobs
+.env
+.env.*
+!.env.example
+keys/
+*.key
+*.pem
+storage/
+models/
+data/
+outputs/
+tmp/
+*.wav
+*.mp3
+*.ogg
+*.log
+
+# Spreadsheets / large local research files
+docs/VOXORA_Project_Tracker.xlsx

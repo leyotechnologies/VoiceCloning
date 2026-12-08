@@ -145,13 +145,83 @@ Large AI model weights and audio files are **not** stored on GitHub (they are gi
    ```
    You should see **`4 passed`**.
 
-### Step 4: Start the Voice Server
+### Step 4: Start the Voice Server (CLI or Uvicorn)
+You can install the local package and `voxora` CLI entrypoint (without re-resolving pinned deps):
+```powershell
+pip install --no-deps --no-build-isolation -e .
+voxora doctor
+voxora serve --host 127.0.0.1 --port 8000
+```
+Or run Uvicorn directly:
 ```powershell
 uvicorn api.app:app --app-dir src --host 127.0.0.1 --port 8000
 ```
-Once running, open **http://127.0.0.1:8000/docs** in your browser to see and test all API endpoints visually!
+Once running, open **http://127.0.0.1:8000/dashboard** for the Web UI or **http://127.0.0.1:8000/docs** for interactive OpenAPI docs!
 
-> **Important Safety Notice:** Do **not** expose this server to the public internet yet—user login keys (`T3.1`) are still in the pending task list.
+> **Important Security Notice:** Before exposing the server beyond `127.0.0.1`, always set both `VOXORA_MASTER_KEY` and `VOXORA_API_KEYS` (and `VOXORA_ENV=production` in production deployments).
+
+---
+
+## Developer CLI (`voxora`), Python SDK & Docker
+
+### 1. CLI Quick Start (`src/voxora_cli.py`)
+```powershell
+# Generate an AES-256 master key & inspect local runtime readiness
+voxora keygen
+voxora doctor
+
+# Probe server liveness & readiness
+voxora health --ready
+
+# Manage encrypted voice profiles
+voxora profile create --file reference.wav --name "Speaker A" --scope tts_synthesis,voice_agent
+voxora profile list
+voxora profile update <profile_id> --name "Speaker A Primary" --active
+
+# Clone speech (standard, long, or chunked streaming) & verify watermark
+voxora clone --profile <profile_id> --text "Vanakkam! Welcome to VOXORA." --language ta-en --normalize-text --out out.wav
+voxora watermark-check out.wav
+```
+
+### 2. Python SDK (`src/voxora_client.py`)
+Both synchronous (`VoxoraClient`) and asynchronous (`AsyncVoxoraClient`) clients are included:
+```python
+from voxora_client import VoxoraClient
+
+with VoxoraClient("http://127.0.0.1:8000", api_key="your-api-key") as client:
+    print(client.health(), client.ready())
+    profile = client.create_profile("reference.wav", name="Priya", scope=("tts_synthesis", "voice_agent"))
+    pid = profile["profile_id"]
+
+    # Long synthesis with language normalization and speed control
+    audio = client.synthesize_long(
+        "Hello from VOXORA SDK!",
+        pid,
+        language="en",
+        speed_ratio=1.0,
+        normalize_loudness=True,
+    )
+    audio.save("reply.wav")
+
+    # Verify embedded PCM-16 provenance watermark
+    print(client.verify_watermark("reply.wav"))
+```
+`VoxoraClient` and `AsyncVoxoraClient` cover `health()`, `ready()`, `metrics()`, `languages()`, profile CRUD + `consent_challenge()` / `verify_consent()`, `synthesize()`, `synthesize_long()`, `synthesize_stream()`, `synthesize_batch()`, `preprocess_text()`, `rewrite_text()`, `verify_watermark()`, `agent_chat()`, and `transcribe()`.
+
+### 3. Docker & Docker Compose
+Build and run with persistent `./storage`, `./models`, and `./outputs` mounts (runs as non-root `voxora` user with `libsndfile1`, `ffmpeg`, and a `/health` `HEALTHCHECK`):
+```bash
+# Generate a master key in .env first
+python scripts/gen_key.py >> .env
+
+# CPU / CI image (default)
+docker compose up --build -d
+
+# NVIDIA CUDA host image
+VOXORA_DOCKER_REQS=requirements.txt \
+VOXORA_DOCKER_PIP_INDEX=https://download.pytorch.org/whl/cu128 \
+docker compose up --build -d
+```
 
 ---
 
@@ -159,9 +229,12 @@ Once running, open **http://127.0.0.1:8000/docs** in your browser to see and tes
 
 | Folder / File | What's Inside (Plain English) | On GitHub? |
 | :--- | :--- | :--- |
-| `src/api/` | Web server & endpoints where requests arrive (`/profiles`, `/synthesize`, `/health`) | Yes |
+| `src/api/` | Web server & endpoints where requests arrive (`/profiles`, `/synthesize`, `/ready`, `/health`) | Yes |
 | `src/engine/` | The brain: AI model connector, voice storage encryption, GPU memory safety | Yes |
-| `src/tests/` | Automated tests that verify nothing is broken (`78` fast + `4` live GPU) | Yes |
+| `src/voxora_client.py` | Sync (`VoxoraClient`) & async (`AsyncVoxoraClient`) Python SDK | Yes |
+| `src/voxora_cli.py` | `voxora` CLI tool (`serve`, `keygen`, `doctor`, `health`, `profile`, `clone`, `batch`, `rewrite`, `watermark-check`) | Yes |
+| `Dockerfile`, `docker-compose.yml` | Non-root `python:3.11-slim` container with `libsndfile1`, `ffmpeg`, `HEALTHCHECK`, and persistent volumes | Yes |
+| `src/tests/` | Automated tests that verify nothing is broken (offline CPU + live GPU suites) | Yes |
 | `evaluation/` | Speaker-matching check (checks if cloned voice sounds like the real person) | Yes |
 | `scripts/` | Small helper tools (make a secret key, check computer GPU/Python setup) | Yes |
 | `docs/` | Project tracker spreadsheet, benchmark reports, and past step logs | Yes |

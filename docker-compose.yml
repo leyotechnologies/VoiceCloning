@@ -1,0 +1,46 @@
+services:
+  voxora:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        # Default CPU image; for NVIDIA CUDA hosts pass:
+        # REQUIREMENTS_FILE: requirements.txt
+        # PIP_EXTRA_INDEX_URL: https://download.pytorch.org/whl/cu128
+        REQUIREMENTS_FILE: ${VOXORA_DOCKER_REQS:-requirements-ci.txt}
+        PIP_EXTRA_INDEX_URL: ${VOXORA_DOCKER_PIP_INDEX:-https://download.pytorch.org/whl/cpu}
+    image: voxora:latest
+    container_name: voxora-api
+    ports:
+      - "${VOXORA_PORT:-8000}:8000"
+    environment:
+      VOXORA_ENV: ${VOXORA_ENV:-development}
+      VOXORA_MASTER_KEY: ${VOXORA_MASTER_KEY:-}
+      VOXORA_API_KEYS: ${VOXORA_API_KEYS:-}
+      VOXORA_CORS_ORIGINS: ${VOXORA_CORS_ORIGINS:-}
+      VOXORA_RATE_LIMIT_PER_MIN: ${VOXORA_RATE_LIMIT_PER_MIN:-60}
+      VOXORA_PRELOAD_MODEL: ${VOXORA_PRELOAD_MODEL:-0}
+      VOXORA_MIN_FREE_VRAM_GB: ${VOXORA_MIN_FREE_VRAM_GB:-2.5}
+      VOXORA_MIN_FREE_VRAM_LOADED_GB: ${VOXORA_MIN_FREE_VRAM_LOADED_GB:-0.75}
+      VOXORA_DEFAULT_SIM_METRIC: ${VOXORA_DEFAULT_SIM_METRIC:-ecapa}
+      GEMINI_API_KEY: ${GEMINI_API_KEY:-}
+      HF_HOME: /app/models/hf_cache
+    volumes:
+      - ./storage:/app/storage
+      - ./models:/app/models
+      - ./outputs:/app/outputs
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3)"]
+      interval: 30s
+      timeout: 5s
+      start_period: 20s
+      retries: 3
+    # Uncomment for NVIDIA Container Toolkit GPU hosts:
+    # deploy:
+    #   resources:
+    #     reservations:
+    #       devices:
+    #         - driver: nvidia
+    #           count: 1
+    #           capabilities: [gpu]
