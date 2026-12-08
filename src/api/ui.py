@@ -353,7 +353,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
             <option value="neutral">neutral</option>
             <option value="casual">casual</option>
             <option value="formal">formal</option>
-            <option value="warm">warm</option>
+            <option value="slang">slang</option>
           </select>
         </div>
       </div>
@@ -427,7 +427,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
             <option value="casual">casual</option>
             <option value="neutral">neutral</option>
             <option value="formal">formal</option>
-            <option value="warm">warm</option>
+            <option value="slang">slang</option>
           </select>
         </div>
         <div style="flex:0 0 auto;align-self:end;">
@@ -1475,13 +1475,18 @@ async function refreshObservability() {
 
   try {
     const rr = await fetch('/ready', {headers: authHeaders()});
-    const rdy = rr.ok ? await rr.json() : {status: 'not_found_or_unavailable', code: rr.status};
+    let rdy;
+    try {
+      rdy = await rr.json();
+    } catch (_) {
+      rdy = {status: 'unavailable', ready: false, code: rr.status};
+    }
     healthOut.ready = rdy;
-    const readyLabel = rdy.status || (rdy.ready === true ? 'ready' : (rr.ok ? 'ready' : 'not ready'));
+    const readyLabel = rdy.status || (rdy.ready === true ? 'ready' : (rr.ok ? 'ready' : 'not_ready'));
     document.getElementById('kpiReady').textContent = String(readyLabel);
     const rp = document.getElementById('topReadyPill');
     rp.textContent = 'Ready: ' + readyLabel;
-    rp.className = 'pill ' + (rr.ok ? 'ok' : 'warn');
+    rp.className = 'pill ' + (rr.ok && rdy.ready !== false ? 'ok' : 'warn');
   } catch (e) {
     healthOut.ready_error = String(e);
     document.getElementById('kpiReady').textContent = 'error';

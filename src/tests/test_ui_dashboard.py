@@ -26,6 +26,7 @@ from fastapi.testclient import TestClient
 from api import app as app_module
 from api.security import rate_limiter
 from api.ui import DASHBOARD_HTML, LISTENING_TEST_HTML
+from engine.language.rewriter import VALID_REGISTERS
 from engine.profile.manager import VoiceProfileManager
 from engine.provider.omnivoice import OmniVoiceAdapter
 
@@ -222,6 +223,14 @@ class TestUIDashboardAndListeningTest(unittest.TestCase):
         for emotion in ("neutral", "happy", "sad", "angry", "calm", "whisper"):
             self.assertIn(f'value="{emotion}"', html)
 
+        # Register dropdowns must match VALID_REGISTERS exactly (no invalid 'warm' option)
+        for select_id in ("sRegister", "agentRegister"):
+            m = re.search(rf'<select id="{select_id}"[^>]*>(.*?)</select>', html, flags=re.DOTALL)
+            self.assertIsNotNone(m, f"Missing <select id=\"{select_id}\">")
+            opts = re.findall(r'<option value="([^"]+)"', m.group(1))
+            self.assertEqual(set(opts), set(VALID_REGISTERS))
+            self.assertNotIn("warm", opts)
+
     def test_dashboard_watermark_observability_and_multiturn_agent(self):
         html = DASHBOARD_HTML
         for token in (
@@ -232,6 +241,7 @@ class TestUIDashboardAndListeningTest(unittest.TestCase):
             "refreshObservability()",
             "/health",
             "/ready",
+            "rdy = await rr.json()",
             "/metrics",
             "id=\"vramBar\"",
             "id=\"obsAutoRefresh\"",
