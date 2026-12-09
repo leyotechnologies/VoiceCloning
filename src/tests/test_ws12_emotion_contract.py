@@ -15,6 +15,7 @@ for _p in (str(_ROOT), str(_ROOT / "src")):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
+from engine.emotion import taxonomy as ws12_taxonomy
 from engine.emotion import (
     DEFAULT_EMOTION_SPEEDS,
     ENV_WS12_EMOTION_ENABLED,
@@ -246,6 +247,183 @@ class TestWS12EmotionContract(unittest.TestCase):
 
         self.assertEqual(legacy_control_to_ws12("whisper"), ("neutral", "whisper"))
         self.assertEqual(legacy_control_to_ws12("happy"), ("happy", "normal"))
+
+    def test_ws12_1_1_modality_reasons_neutral_override_and_fused_conflict(self) -> None:
+        t_happy = EmotionPrediction(modality="text", language="en", primary_emotion="happy", intensity=0.5, confidence=0.8)
+        a_happy = EmotionPrediction(modality="audio", language="en", primary_emotion="happy", intensity=0.75, confidence=0.9)
+        t_unk = EmotionPrediction(modality="text", language="en", primary_emotion="unknown")
+        a_unk = EmotionPrediction(modality="audio", language="en", primary_emotion="unknown")
+        t_amb = EmotionPrediction(modality="text", language="ta-en", primary_emotion="ambiguous")
+        a_angry = EmotionPrediction(modality="audio", language="en", primary_emotion="angry", intensity=0.8, confidence=0.7)
+
+        # 1. Text concrete + audio concrete + agreement
+        dec_agree = resolve_emotion_decision(text_prediction=t_happy, audio_prediction=a_happy)
+        self.assertEqual(dec_agree.decision_reason, "text_audio_agreement")
+        self.assertEqual(dec_agree.selected_emotion, "happy")
+        self.assertAlmostEqual(dec_agree.selected_intensity or 0.0, 0.75)
+        self.assertFalse(dec_agree.conflict_detected)
+
+        # 2. happy + unknown -> text_only_due_to_undetermined_audio (never 'agreement')
+        dec_hu = resolve_emotion_decision(text_prediction=t_happy, audio_prediction=a_unk)
+        self.assertEqual(dec_hu.selected_emotion, "happy")
+        self.assertEqual(dec_hu.decision_reason, "text_only_due_to_undetermined_audio")
+        self.assertAlmostEqual(dec_hu.selected_intensity or 0.0, 0.5)
+        self.assertFalse(dec_hu.conflict_detected)
+
+        # 3. unknown + happy -> audio_fallback_from_undetermined_text
+        dec_uh = resolve_emotion_decision(text_prediction=t_unk, audio_prediction=a_happy)
+        self.assertEqual(dec_uh.selected_emotion, "happy")
+        self.assertEqual(dec_uh.decision_reason, "audio_fallback_from_undetermined_text")
+        self.assertFalse(dec_uh.conflict_detected)
+
+        # 4. unknown + unknown -> both_modalities_undetermined
+        dec_uu = resolve_emotion_decision(text_prediction=t_unk, audio_prediction=a_unk)
+        self.assertEqual(dec_uu.selected_emotion, "unknown")
+        self.assertIsNone(dec_uu.selected_intensity)
+        self.assertEqual(dec_uu.decision_reason, "both_modalities_undetermined")
+        self.assertFalse(dec_uu.conflict_detected)
+
+        # 5. ambiguous + unknown -> ambiguous + both_modalities_undetermined
+        dec_au = resolve_emotion_decision(text_prediction=t_amb, audio_prediction=a_unk)
+        self.assertEqual(dec_au.selected_emotion, "ambiguous")
+        self.assertEqual(dec_au.decision_reason, "both_modalities_undetermined")
+        self.assertFalse(dec_au.conflict_detected)
+
+        # 6. Fused prediction alongside disagreeing modalities preserves conflict flag & reason
+        fused_calm = EmotionPrediction(modality="fused", language="en", primary_emotion="calm", intensity=0.6, confidence=0.85)
+        dec_fused = resolve_emotion_decision(
+            text_prediction=t_happy,
+            audio_prediction=a_angry,
+            fused_prediction=fused_calm,
+        )
+        self.assertTrue(dec_fused.conflict_detected)
+        self.assertEqual(dec_fused.selected_emotion, "calm")
+        self.assertEqual(dec_fused.decision_reason, "fused_prediction_with_modality_conflict")
+
+        # 7. Explicit manual 'neutral' override is distinct from absent override default 'neutral'
+        dec_default = resolve_emotion_decision()
+        self.assertEqual(dec_default.selected_emotion, "neutral")
+        self.assertFalse(dec_default.override_applied)
+        self.assertEqual(dec_default.selected_source, "default")
+
+        dec_manual_neutral = resolve_emotion_decision(
+            text_prediction=t_happy,
+            audio_prediction=a_angry,
+            manual_emotion="neutral",
+        )
+        self.assertEqual(dec_manual_neutral.selected_emotion, "neutral")
+        self.assertTrue(dec_manual_neutral.override_applied)
+        self.assertTrue(dec_manual_neutral.conflict_detected)
+        self.assertEqual(dec_manual_neutral.selected_source, "manual_override")
+        self.assertEqual(dec_manual_neutral.decision_reason, "manual_override_with_modality_conflict")
+
+    def test_ws12_1_1_schema_hardening_immutability_and_flag_parsing(self) -> None:
+        # 1. secondary_emotions rejects undetermined, duplicates, and primary duplication
+        for bad_sec in ("unknown", "ambiguous"):
+            with self.assertRaises(ValidationError):
+                EmotionScore(emotion=bad_sec, score=0.4)
+
+        with self.assertRaises(ValidationError):
+            EmotionPrediction(
+                modality="text",
+                primary_emotion="happy",
+                secondary_emotions=[
+                    EmotionScore(emotion="sad", score=0.2),
+                    EmotionScore(emotion="sad", score=0.3),
+                ],
+            )
+        with self.assertRaises(ValidationError):
+            EmotionPrediction(
+                modality="text",
+                primary_emotion="happy",
+                secondary_emotions=[EmotionScore(emotion="happy", score=0.4)],
+            )
+
+        # 2. Numeric strings rejected alongside bool, NaN, Inf, and out-of-range
+        for bad_num in ("0.5", "0", "nan", True, False, float("nan"), float("inf"), -0.01, 1.01):
+            with self.assertRaises(ValidationError):
+                EmotionPrediction(modality="text", primary_emotion="happy", intensity=bad_num)  # type: ignore[arg-type]
+            with self.assertRaises(ValidationError):
+                EmotionPrediction(modality="text", primary_emotion="happy", confidence=bad_num)  # type: ignore[arg-type]
+            with self.assertRaises(ValidationError):
+                EmotionScore(emotion="calm", score=bad_num)  # type: ignore[arg-type]
+            with self.assertRaises(ValueError):
+                resolve_emotion_decision(manual_emotion="happy", manual_intensity=bad_num)  # type: ignore[arg-type]
+
+        with self.assertRaises(ValidationError):
+            EmotionSegmentTimestamp(start_s="0.0", end_s=1.0, emotion="happy")  # type: ignore[arg-type]
+        with self.assertRaises(ValidationError):
+            EmotionSegmentTimestamp(start_s=-0.1, end_s=1.0, emotion="happy")
+
+        # 3. Zero-length timestamps permitted; out-of-order & overlapping rejected
+        zero_seg = EmotionSegmentTimestamp(start_s=1.0, end_s=1.0, emotion="calm", confidence=1)
+        p_ts = EmotionPrediction(
+            modality="audio",
+            language="ta",
+            primary_emotion="happy",
+            intensity=1,
+            segment_timestamps=[
+                EmotionSegmentTimestamp(start_s=0.0, end_s=1.0, emotion="neutral"),
+                zero_seg,
+                EmotionSegmentTimestamp(start_s=1.0, end_s=2.0, emotion="happy"),
+            ],
+        )
+        self.assertEqual(len(p_ts.segment_timestamps), 3)
+        # Roundtrip JSON serialization preserves exact values without fabrication
+        p_round = EmotionPrediction.model_validate_json(p_ts.model_dump_json())
+        self.assertEqual(p_round, p_ts)
+        self.assertIsNone(p_round.confidence)
+
+        # Reject extra forbidden fields
+        with self.assertRaises(ValidationError):
+            EmotionPrediction(modality="text", unknown_extra="x")  # type: ignore[call-arg]
+
+        # Out-of-order timestamps rejected
+        with self.assertRaises(ValidationError):
+            EmotionPrediction(
+                modality="audio",
+                primary_emotion="sad",
+                segment_timestamps=[
+                    EmotionSegmentTimestamp(start_s=2.0, end_s=3.0, emotion="sad"),
+                    EmotionSegmentTimestamp(start_s=1.0, end_s=1.5, emotion="sad"),
+                ],
+            )
+        # Overlapping timestamps rejected
+        with self.assertRaises(ValidationError):
+            EmotionPrediction(
+                modality="audio",
+                primary_emotion="sad",
+                segment_timestamps=[
+                    EmotionSegmentTimestamp(start_s=0.0, end_s=1.5, emotion="sad"),
+                    EmotionSegmentTimestamp(start_s=1.0, end_s=2.0, emotion="sad"),
+                ],
+            )
+
+        # 4. Frozen model immutability & validated model_copy
+        with self.assertRaises(ValidationError):
+            p_ts.primary_emotion = "sad"  # type: ignore[misc]
+        with self.assertRaises(ValidationError):
+            p_ts.model_copy(update={"intensity": 1.5})
+        copied_valid = p_ts.model_copy(update={"intensity": 0.4})
+        self.assertAlmostEqual(copied_valid.intensity or 0.0, 0.4)
+
+        dec = resolve_emotion_decision(text_prediction=p_ts.model_copy(update={"modality": "text"}))
+        with self.assertRaises(ValidationError):
+            dec.selected_emotion = "angry"  # type: ignore[misc]
+        with self.assertRaises(ValidationError):
+            dec.model_copy(update={"override_applied": True, "selected_emotion": "unknown"})
+
+        # 5. Language alias mapping is immutable
+        with self.assertRaises(TypeError):
+            ws12_taxonomy._LANGUAGE_ALIASES["fr"] = "fr"  # type: ignore[index]
+
+        # 6. Feature flag env parsing edge cases
+        for falsy in ("", "0", "false", "FALSE", "no", "invalid_value"):
+            with patch.dict(os.environ, {ENV_WS12_EMOTION_ENABLED: falsy}):
+                self.assertFalse(is_ws12_emotion_enabled())
+        for truthy in ("1", "true", "TRUE", "yes", "Yes"):
+            with patch.dict(os.environ, {ENV_WS12_EMOTION_ENABLED: truthy}):
+                self.assertTrue(is_ws12_emotion_enabled())
 
 
 if __name__ == "__main__":

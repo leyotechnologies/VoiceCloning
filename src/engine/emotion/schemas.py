@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import math
-from typing import Any, List, Literal, Optional
+from typing import Any, Dict, List, Literal, Optional
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
@@ -15,32 +15,53 @@ from engine.emotion.taxonomy import (
 )
 
 
-def _check_unit_float(value: Optional[float], field_name: str) -> Optional[float]:
+def _check_unit_float(value: Any, field_name: str) -> Optional[float]:
     if value is None:
         return None
-    if isinstance(value, bool):
-        raise ValueError(f"{field_name} must be a numeric float in [0.0, 1.0], not bool.")
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(
+            f"{field_name} must be an int/float in [0.0, 1.0], not {type(value).__name__}."
+        )
     val = float(value)
     if not math.isfinite(val) or val < 0.0 or val > 1.0:
         raise ValueError(f"{field_name} must be a finite float between 0.0 and 1.0 (got {value!r}).")
     return val
 
 
-def _check_valence(value: Optional[float]) -> Optional[float]:
+def _check_valence(value: Any) -> Optional[float]:
     if value is None:
         return None
-    if isinstance(value, bool):
-        raise ValueError("valence must be a numeric float in [-1.0, 1.0], not bool.")
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(
+            f"valence must be an int/float in [-1.0, 1.0], not {type(value).__name__}."
+        )
     val = float(value)
     if not math.isfinite(val) or val < -1.0 or val > 1.0:
         raise ValueError(f"valence must be a finite float between -1.0 and 1.0 (got {value!r}).")
     return val
 
 
-class EmotionScore(BaseModel):
-    """Ranked secondary/candidate emotion hypothesis without fabricating missing scores."""
+class _ValidatedFrozenModel(BaseModel):
+    """Frozen Pydantic model whose model_copy(update=...) re-validates changes cleanly."""
 
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    def model_copy(
+        self,
+        *,
+        update: Optional[Dict[str, Any]] = None,
+        deep: bool = False,
+    ) -> Any:
+        if not update:
+            return super().model_copy(deep=deep)
+        base = super().model_copy(deep=True) if deep else self
+        payload = {name: getattr(base, name) for name in type(self).model_fields}
+        payload.update(update)
+        return type(self).model_validate(payload)
+
+
+class EmotionScore(_ValidatedFrozenModel):
+    """Ranked secondary canonical emotion hypothesis without fabricating missing scores."""
 
     emotion: str
     score: Optional[float] = None
@@ -48,7 +69,8 @@ class EmotionScore(BaseModel):
     @field_validator("emotion")
     @classmethod
     def _val_emotion(cls, v: str) -> str:
-        return normalize_emotion_label(v, allow_undetermined=True)
+        # Secondary hypotheses must be canonical emotions, never 'unknown' or 'ambiguous'.
+        return normalize_emotion_label(v, allow_undetermined=False)
 
     @field_validator("score", mode="before")
     @classmethod
@@ -56,10 +78,12 @@ class EmotionScore(BaseModel):
         return _check_unit_float(v, "score")
 
 
-class EmotionSegmentTimestamp(BaseModel):
-    """Time-aligned segment span for audio/streaming emotion predictions."""
+class EmotionSegmentTimestamp(_ValidatedFrozenModel):
+    """Time-aligned segment span for audio/streaming emotion predictions.
 
-    model_config = ConfigDict(extra="forbid")
+    Zero-length point spans (``start_s == end_s``) are explicitly permitted cleanly;
+    negative timestamps and inverted spans (``end_s < start_s``) are rejected.
+    """
 
     start_s: float
     end_s: float
@@ -69,8 +93,8 @@ class EmotionSegmentTimestamp(BaseModel):
     @field_validator("start_s", "end_s", mode="before")
     @classmethod
     def _val_time(cls, v: Any) -> float:
-        if v is None or isinstance(v, bool):
-            raise ValueError("Timestamp must be numeric.")
+        if isinstance(v, bool) or not isinstance(v, (int, float)):
+            raise ValueError(f"Timestamp must be numeric (int/float), not {type(v).__name__}.")
         val = float(v)
         if not math.isfinite(val) or val < 0.0:
             raise ValueError(f"Timestamp must be >= 0.0 (got {v!r}).")
@@ -93,10 +117,8 @@ class EmotionSegmentTimestamp(BaseModel):
         return self
 
 
-class EmotionPrediction(BaseModel):
+class EmotionPrediction(_ValidatedFrozenModel):
     """Normalized emotion understanding output from text, audio, or fused inference."""
-
-    model_config = ConfigDict(extra="forbid")
 
     modality: Literal["text", "audio", "fused"]
     language: str = "unknown"
@@ -153,16 +175,39 @@ class EmotionPrediction(BaseModel):
         return _check_unit_float(v, "arousal")
 
     @model_validator(mode="after")
-    def _check_undetermined_review(self) -> "EmotionPrediction":
+    def _validate_prediction_invariants(self) -> "EmotionPrediction":
+        seen_sec: set[str] = set()
+        for item in self.secondary_emotions:
+            if item.emotion == self.primary_emotion:
+                raise ValueError(
+                    f"secondary_emotions must not duplicate primary_emotion ({self.primary_emotion!r})."
+                )
+            if item.emotion in seen_sec:
+                raise ValueError(
+                    f"secondary_emotions must not contain duplicate label {item.emotion!r}."
+                )
+            seen_sec.add(item.emotion)
+
+        prev_seg: Optional[EmotionSegmentTimestamp] = None
+        for seg in self.segment_timestamps:
+            if prev_seg is not None:
+                if seg.start_s < prev_seg.start_s:
+                    raise ValueError(
+                        "segment_timestamps must be in non-decreasing chronological start_s order."
+                    )
+                if seg.start_s < prev_seg.end_s:
+                    raise ValueError(
+                        f"segment_timestamps overlap ({seg.start_s} < previous end_s {prev_seg.end_s})."
+                    )
+            prev_seg = seg
+
         if "needs_review" not in self.model_fields_set and self.primary_emotion in ("unknown", "ambiguous"):
-            self.needs_review = True
+            object.__setattr__(self, "needs_review", True)
         return self
 
 
-class EmotionDecision(BaseModel):
+class EmotionDecision(_ValidatedFrozenModel):
     """Auditable fusion & manual-override decision preserving separate modality evidence."""
-
-    model_config = ConfigDict(extra="forbid")
 
     text_prediction: Optional[EmotionPrediction] = None
     audio_prediction: Optional[EmotionPrediction] = None
@@ -261,6 +306,10 @@ def resolve_emotion_decision(
         )
     elif text_prediction is not None and audio_prediction is not None:
         auto_source = "automatic"
+        t_emo = text_prediction.primary_emotion
+        a_emo = audio_prediction.primary_emotion
+        t_und = t_emo in ("unknown", "ambiguous")
+        a_und = a_emo in ("unknown", "ambiguous")
         if conflict_detected:
             t_conf = text_prediction.confidence
             a_conf = audio_prediction.confidence
@@ -273,18 +322,26 @@ def resolve_emotion_decision(
                 auto_emotion = "ambiguous"
                 auto_intensity = None
                 auto_reason = "modality_conflict_unresolved_ambiguous"
-        elif text_prediction.primary_emotion not in ("unknown", "ambiguous"):
-            auto_emotion = text_prediction.primary_emotion
+        elif not t_und and not a_und:
+            auto_emotion = t_emo
             auto_intensity = (
                 audio_prediction.intensity
                 if audio_prediction.intensity is not None
                 else text_prediction.intensity
             )
             auto_reason = "text_audio_agreement"
-        else:
-            auto_emotion = audio_prediction.primary_emotion
+        elif not t_und and a_und:
+            auto_emotion = t_emo
+            auto_intensity = text_prediction.intensity
+            auto_reason = "text_only_due_to_undetermined_audio"
+        elif t_und and not a_und:
+            auto_emotion = a_emo
             auto_intensity = audio_prediction.intensity
             auto_reason = "audio_fallback_from_undetermined_text"
+        else:
+            auto_emotion = "ambiguous" if "ambiguous" in (t_emo, a_emo) else "unknown"
+            auto_intensity = None
+            auto_reason = "both_modalities_undetermined"
     elif text_prediction is not None:
         auto_source = "automatic"
         auto_emotion = text_prediction.primary_emotion

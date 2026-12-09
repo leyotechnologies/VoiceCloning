@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import os
-from typing import Tuple
+from types import MappingProxyType
+from typing import Mapping, Tuple
 
 ENV_WS12_EMOTION_ENABLED = "VOXORA_WS12_EMOTION_ENABLED"
 
@@ -56,15 +57,17 @@ WS12_LANGUAGES: Tuple[str, ...] = (
     "unknown",
 )
 
-_LANGUAGE_ALIASES = {
-    "ta": "ta",
-    "tamil": "ta",
-    "en": "en",
-    "english": "en",
-    "ta-en": "ta-en",
-    "tanglish": "ta-en",
-    "unknown": "unknown",
-}
+_LANGUAGE_ALIASES: Mapping[str, str] = MappingProxyType(
+    {
+        "ta": "ta",
+        "tamil": "ta",
+        "en": "en",
+        "english": "en",
+        "ta-en": "ta-en",
+        "tanglish": "ta-en",
+        "unknown": "unknown",
+    }
+)
 
 
 def is_ws12_emotion_enabled() -> bool:
