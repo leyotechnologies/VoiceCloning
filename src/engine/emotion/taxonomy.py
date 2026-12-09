@@ -17,6 +17,7 @@ WS12_EMOTION_LABELS: Tuple[str, ...] = (
     "fearful",
     "surprised",
     "calm",
+    "disgusted",
 )
 
 WS12_UNDETERMINED_LABELS: Tuple[str, ...] = (
@@ -69,6 +70,28 @@ _LANGUAGE_ALIASES: Mapping[str, str] = MappingProxyType(
     }
 )
 
+_EMOTION_ALIASES: Mapping[str, str] = MappingProxyType(
+    {
+        "neutral": "neutral",
+        "happy": "happy",
+        "happiness": "happy",
+        "sad": "sad",
+        "sadness": "sad",
+        "angry": "angry",
+        "anger": "angry",
+        "fearful": "fearful",
+        "fear": "fearful",
+        "surprised": "surprised",
+        "surprise": "surprised",
+        "calm": "calm",
+        "calmness": "calm",
+        "disgusted": "disgusted",
+        "disgust": "disgusted",
+        "repulsed": "disgusted",
+        "revulsion": "disgusted",
+    }
+)
+
 
 def is_ws12_emotion_enabled() -> bool:
     """Return True only when the WS12 emotion pipeline feature flag is explicitly enabled."""
@@ -88,10 +111,11 @@ def normalize_emotion_label(label: str, *, allow_undetermined: bool = True) -> s
         raise ValueError(
             f"'{cleaned}' is a contextual tag, not an emotion. Place it in contextual_tags."
         )
+    canonical = _EMOTION_ALIASES.get(cleaned, cleaned)
     valid = WS12_PREDICTION_LABELS if allow_undetermined else WS12_EMOTION_LABELS
-    if cleaned not in valid:
+    if canonical not in valid:
         raise ValueError(f"Unsupported emotion label '{label}'. Expected one of {list(valid)}.")
-    return cleaned
+    return canonical
 
 
 def normalize_delivery_style(style: str) -> str:

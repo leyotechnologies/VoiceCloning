@@ -54,7 +54,7 @@ class TestWS12EmotionContract(unittest.TestCase):
     def test_canonical_taxonomy_and_rejections(self) -> None:
         self.assertEqual(
             WS12_EMOTION_LABELS,
-            ("neutral", "happy", "sad", "angry", "fearful", "surprised", "calm"),
+            ("neutral", "happy", "sad", "angry", "fearful", "surprised", "calm", "disgusted"),
         )
         self.assertNotIn("whisper", WS12_EMOTION_LABELS)
         self.assertEqual(WS12_DELIVERY_STYLES, ("normal", "whisper"))
@@ -424,6 +424,123 @@ class TestWS12EmotionContract(unittest.TestCase):
         for truthy in ("1", "true", "TRUE", "yes", "Yes"):
             with patch.dict(os.environ, {ENV_WS12_EMOTION_ENABLED: truthy}):
                 self.assertTrue(is_ws12_emotion_enabled())
+
+    def test_ws12_1_2_disgusted_taxonomy_aliases_schemas_and_decision_preservation(self) -> None:
+        # 1. Canonical label presence and separation from non-canonical states
+        self.assertEqual(len(WS12_EMOTION_LABELS), 8)
+        self.assertIn("disgusted", WS12_EMOTION_LABELS)
+        self.assertNotIn("unknown", WS12_EMOTION_LABELS)
+        self.assertNotIn("undetermined", WS12_EMOTION_LABELS)
+        self.assertNotIn("undetermined", WS12_UNDETERMINED_LABELS)
+
+        for non_canon in ("unknown", "ambiguous", "undetermined"):
+            with self.assertRaises(ValueError):
+                normalize_emotion_label(non_canon, allow_undetermined=False)
+        with self.assertRaises(ValueError):
+            normalize_emotion_label("undetermined", allow_undetermined=True)
+
+        # 2. Unambiguous aliases for 'disgusted' and existing 7 labels normalize cleanly
+        for raw, expected in (
+            ("disgusted", "disgusted"),
+            ("Disgust", "disgusted"),
+            (" repulsed ", "disgusted"),
+            ("REVULSION", "disgusted"),
+            ("happiness", "happy"),
+            ("sadness", "sad"),
+            ("anger", "angry"),
+            ("fear", "fearful"),
+            ("surprise", "surprised"),
+            ("calmness", "calm"),
+        ):
+            self.assertEqual(normalize_emotion_label(raw, allow_undetermined=False), expected)
+            self.assertEqual(normalize_emotion_label(raw, allow_undetermined=True), expected)
+
+        with self.assertRaises(TypeError):
+            ws12_taxonomy._EMOTION_ALIASES["bored"] = "sad"  # type: ignore[index]
+
+        # 3. Primary, secondary, and timestamp support + duplicate/undetermined rejections
+        p_dis = EmotionPrediction(
+            modality="text",
+            language="ta-en",
+            primary_emotion="disgust",
+            secondary_emotions=[EmotionScore(emotion="angry", score=0.3)],
+            intensity=0.7,
+            confidence=0.85,
+            segment_timestamps=[EmotionSegmentTimestamp(start_s=0.0, end_s=1.2, emotion="revulsion")],
+        )
+        self.assertEqual(p_dis.primary_emotion, "disgusted")
+        self.assertFalse(p_dis.needs_review)
+        self.assertEqual(p_dis.segment_timestamps[0].emotion, "disgusted")
+
+        p_sec = EmotionPrediction(
+            modality="audio",
+            language="ta",
+            primary_emotion="angry",
+            secondary_emotions=[EmotionScore(emotion="disgust", score=0.4)],
+            confidence=0.8,
+        )
+        self.assertEqual(p_sec.secondary_emotions[0].emotion, "disgusted")
+        self.assertEqual(EmotionPrediction.model_validate_json(p_dis.model_dump_json()), p_dis)
+
+        # Primary duplicate (even via alias) and duplicate secondaries still rejected
+        with self.assertRaises(ValidationError):
+            EmotionPrediction(
+                modality="text",
+                primary_emotion="disgusted",
+                secondary_emotions=[EmotionScore(emotion="disgust", score=0.2)],
+            )
+        with self.assertRaises(ValidationError):
+            EmotionPrediction(
+                modality="text",
+                primary_emotion="angry",
+                secondary_emotions=[
+                    EmotionScore(emotion="disgusted", score=0.3),
+                    EmotionScore(emotion="disgust", score=0.2),
+                ],
+            )
+        with self.assertRaises(ValidationError):
+            EmotionPrediction(
+                modality="text",
+                primary_emotion="disgusted",
+                secondary_emotions=[EmotionScore(emotion="unknown", score=0.2)],
+            )
+
+        # 4. Decision resolution & manual override preservation with 'disgusted'
+        a_dis = EmotionPrediction(
+            modality="audio",
+            language="ta-en",
+            primary_emotion="disgusted",
+            intensity=0.8,
+            confidence=0.9,
+        )
+        dec_agree = resolve_emotion_decision(text_prediction=p_dis, audio_prediction=a_dis)
+        self.assertEqual(dec_agree.selected_emotion, "disgusted")
+        self.assertEqual(dec_agree.decision_reason, "text_audio_agreement")
+        self.assertFalse(dec_agree.conflict_detected)
+
+        t_unk = EmotionPrediction(modality="text", language="en", primary_emotion="unknown")
+        dec_fallback = resolve_emotion_decision(text_prediction=t_unk, audio_prediction=a_dis)
+        self.assertEqual(dec_fallback.selected_emotion, "disgusted")
+        self.assertEqual(dec_fallback.decision_reason, "audio_fallback_from_undetermined_text")
+
+        a_angry = EmotionPrediction(modality="audio", language="en", primary_emotion="angry", confidence=0.7)
+        dec_conf = resolve_emotion_decision(text_prediction=p_dis, audio_prediction=a_angry)
+        self.assertTrue(dec_conf.conflict_detected)
+        self.assertEqual(dec_conf.selected_emotion, "disgusted")
+        self.assertEqual(dec_conf.decision_reason, "modality_conflict_selected_text_higher_confidence")
+
+        dec_ovr = resolve_emotion_decision(
+            text_prediction=p_dis,
+            audio_prediction=a_angry,
+            manual_emotion="disgust",
+            manual_intensity=0.55,
+        )
+        self.assertTrue(dec_ovr.override_applied)
+        self.assertTrue(dec_ovr.conflict_detected)
+        self.assertEqual(dec_ovr.selected_source, "manual_override")
+        self.assertEqual(dec_ovr.selected_emotion, "disgusted")
+        self.assertEqual(dec_ovr.decision_reason, "manual_override_with_modality_conflict")
+        self.assertEqual(EmotionDecision.model_validate_json(dec_ovr.model_dump_json()), dec_ovr)
 
 
 if __name__ == "__main__":
