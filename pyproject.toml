@@ -25,13 +25,16 @@ dependencies = [
 [project.scripts]
 voxora = "voxora_cli:main"
 
+[project.gui-scripts]
+voxora-desktop = "desktop.launcher:main"
+
 [tool.setuptools]
 package-dir = {"" = "src"}
 py-modules = ["voxora_cli", "voxora_client"]
 
 [tool.setuptools.packages.find]
 where = ["src"]
-include = ["api*", "engine*"]
+include = ["api*", "engine*", "desktop*"]
 exclude = ["tests*"]
 
 [tool.pytest.ini_options]
