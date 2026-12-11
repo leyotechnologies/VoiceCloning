@@ -17,7 +17,7 @@ import subprocess
 import sys
 import threading
 import time
-from typing import Any, Callable, Dict, IO, List, Optional
+from typing import Any, Callable, Dict, IO, List, Optional, Tuple
 from urllib.parse import unquote, urlsplit
 
 import httpx
@@ -38,6 +38,21 @@ _UI_DIR = Path(__file__).resolve().parent / "ui"
 _ASSETS_DIR = Path(__file__).resolve().parent / "assets"
 _SRC_DIR = Path(__file__).resolve().parents[1]
 _ROOT_DIR = _SRC_DIR.parent
+
+# Deterministic production defaults applied after stripping all inherited VOXORA_* env overrides.
+DESKTOP_BACKEND_ENV_DEFAULTS: Dict[str, str] = {
+    "VOXORA_ENV": "production",
+    "VOXORA_HOST": "127.0.0.1",
+    "VOXORA_WORKERS": "1",
+    "WEB_CONCURRENCY": "1",
+    "UVICORN_WORKERS": "1",
+    "VOXORA_PRELOAD_MODEL": "0",
+    "VOXORA_MIN_FREE_VRAM_GB": "2.5",
+    "VOXORA_MIN_FREE_VRAM_LOADED_GB": "0.75",
+    "VOXORA_GPU_LOCK_TIMEOUT_S": "30.0",
+    "VOXORA_MAX_UPLOAD_MB": "25",
+    "VOXORA_WS12_EMOTION_ENABLED": "0",
+}
 
 _MIME_TYPES: Dict[str, str] = {
     ".html": "text/html; charset=utf-8",
@@ -152,20 +167,27 @@ if sys.platform == "win32":
             _kernel32.CloseHandle(proc_handle)
         return int(job)
 
+    def _close_job_handle_only(job: Optional[int]) -> None:
+        if job:
+            try:
+                _kernel32.CloseHandle(wintypes.HANDLE(job))
+            except Exception:
+                pass
+
     def _terminate_and_close_job(job: Optional[int]) -> None:
         if job:
             try:
                 _kernel32.TerminateJobObject(wintypes.HANDLE(job), 0)
             except Exception:
                 pass
-            try:
-                _kernel32.CloseHandle(wintypes.HANDLE(job))
-            except Exception:
-                pass
+            _close_job_handle_only(job)
 
 else:
 
     def _create_kill_on_close_job(pid: int) -> Optional[int]:
+        return None
+
+    def _close_job_handle_only(job: Optional[int]) -> None:
         return None
 
     def _terminate_and_close_job(job: Optional[int]) -> None:
@@ -239,7 +261,7 @@ class DesktopBackendSupervisor:
         self,
         paths: Optional[DesktopPaths] = None,
         *,
-        startup_timeout_s: float = 45.0,
+        startup_timeout_s: float = 60.0,
         master_key: Optional[str] = None,
         api_key: Optional[str] = None,
     ) -> None:
@@ -252,6 +274,9 @@ class DesktopBackendSupervisor:
         self._proc: Optional[subprocess.Popen[bytes]] = None
         self._job_handle: Optional[int] = None
         self._log_fh: Optional[IO[bytes]] = None
+        self._ctrl_srv: Optional[socket.socket] = None
+        self._ctrl_conn: Optional[socket.socket] = None
+        self._ctrl_secret: Optional[str] = None
         self._lock = threading.Lock()
         self.backend_log_path = self.paths.logs_dir / "backend.log"
 
@@ -260,32 +285,35 @@ class DesktopBackendSupervisor:
         with self._lock:
             return self._proc is not None and self._proc.poll() is None
 
-    def _build_subprocess_cmd(self, port: int) -> List[str]:
+    def _build_subprocess_cmd(self, port: int, shutdown_port: Optional[int] = None) -> List[str]:
         exe = _select_windowless_python()
+        args = ["--backend-worker", "--host", "127.0.0.1", "--port", str(port)]
+        if shutdown_port is not None:
+            args.extend(["--shutdown-port", str(shutdown_port)])
         if getattr(sys, "frozen", False):
-            return [exe, "--backend-worker", "--host", "127.0.0.1", "--port", str(port)]
-        return [exe, "-m", "desktop.launcher", "--backend-worker", "--host", "127.0.0.1", "--port", str(port)]
+            return [exe, *args]
+        return [exe, "-m", "desktop.launcher", *args]
 
     def _build_subprocess_env(self, port: int) -> Dict[str, str]:
         env = os.environ.copy()
-        # Enforce isolated %LOCALAPPDATA%\VOXORA storage/models/cache and loopback auth
+        # Strip ALL inherited VOXORA_* and worker overrides so no dev/webhook flags can leak in.
+        for key in [k for k in env if k.upper().startswith("VOXORA_")]:
+            env.pop(key, None)
+        for key in ("WEB_CONCURRENCY", "UVICORN_WORKERS"):
+            env.pop(key, None)
+
+        # Preserve OS/Python/CUDA runtime variables while enforcing isolated desktop defaults.
         existing_pp = env.get("PYTHONPATH", "").strip()
         base_pp = f"{_SRC_DIR}{os.pathsep}{_ROOT_DIR}"
         env["PYTHONPATH"] = f"{base_pp}{os.pathsep}{existing_pp}" if existing_pp else base_pp
-        env["VOXORA_ENV"] = "production"
-        env["VOXORA_HOST"] = "127.0.0.1"
+        env.update(DESKTOP_BACKEND_ENV_DEFAULTS)
         env["VOXORA_PORT"] = str(port)
-        env["VOXORA_WORKERS"] = "1"
-        env["WEB_CONCURRENCY"] = "1"
-        env["UVICORN_WORKERS"] = "1"
         env["VOXORA_STORAGE_DIR"] = str(self.paths.storage_dir)
         env["VOXORA_OUTPUT_DIR"] = str(self.paths.outputs_dir)
         env["VOXORA_MODEL_DIR"] = str(self.paths.models_dir)
         env["HF_HOME"] = str(self.paths.hf_cache_dir)
         env["VOXORA_MASTER_KEY"] = self.master_key
         env["VOXORA_API_KEYS"] = f"desktop_user:{self.api_key}"
-        env["VOXORA_PRELOAD_MODEL"] = "0"
-        env.pop("VOXORA_CORS_ORIGINS", None)
         return env
 
     def start(self) -> str:
@@ -296,8 +324,15 @@ class DesktopBackendSupervisor:
 
             self.paths.ensure_dirs()
             port = _reserve_loopback_port()
-            cmd = self._build_subprocess_cmd(port)
+            ctrl_srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            ctrl_srv.bind(("127.0.0.1", 0))
+            ctrl_srv.listen(4)
+            ctrl_port = int(ctrl_srv.getsockname()[1])
+            ctrl_secret = generate_session_token()
+
+            cmd = self._build_subprocess_cmd(port, shutdown_port=ctrl_port)
             env = self._build_subprocess_env(port)
+            env["VOXORA_DESKTOP_SHUTDOWN_SECRET"] = ctrl_secret
             self._log_fh = open(self.backend_log_path, "ab")
             popen_kwargs: Dict[str, Any] = {
                 "cwd": str(self.paths.base_dir),
@@ -312,13 +347,22 @@ class DesktopBackendSupervisor:
             try:
                 proc = subprocess.Popen(cmd, **popen_kwargs)
             except OSError as exc:
+                try:
+                    ctrl_srv.close()
+                except OSError:
+                    pass
                 self._close_log_handle_unlocked()
                 raise BackendStartupError(f"Failed to launch VOXORA backend process: {exc}") from exc
 
             self._proc = proc
+            self._ctrl_srv = ctrl_srv
+            self._ctrl_secret = ctrl_secret
+            self._ctrl_conn = None
             self._job_handle = _create_kill_on_close_job(proc.pid)
             self.port = port
             self.base_url = f"http://127.0.0.1:{port}"
+
+            self._start_control_accept_thread(ctrl_srv, ctrl_secret, proc)
 
         deadline = time.monotonic() + self.startup_timeout_s
         last_error = "Timed out waiting for /health."
@@ -329,7 +373,7 @@ class DesktopBackendSupervisor:
                         _read_redacted_log_tail(
                             self.backend_log_path,
                             max_lines=25,
-                            secrets_to_scrub=(self.master_key, self.api_key),
+                            secrets_to_scrub=self._secrets_to_scrub(),
                         )
                     )
                     self.stop()
@@ -349,13 +393,82 @@ class DesktopBackendSupervisor:
             _read_redacted_log_tail(
                 self.backend_log_path,
                 max_lines=25,
-                secrets_to_scrub=(self.master_key, self.api_key),
+                secrets_to_scrub=self._secrets_to_scrub(),
             )
         )
         self.stop()
         raise BackendStartupError(
             f"VOXORA backend did not become healthy within {self.startup_timeout_s:.1f}s ({last_error}).\n{tail}".strip()
         )
+
+    def _secrets_to_scrub(self) -> Tuple[str, ...]:
+        items: List[str] = [self.master_key, self.api_key]
+        if self._ctrl_secret:
+            items.append(self._ctrl_secret)
+        return tuple(items)
+
+    def _start_control_accept_thread(
+        self,
+        ctrl_srv: socket.socket,
+        ctrl_secret: str,
+        proc: Optional[subprocess.Popen[bytes]],
+        *,
+        timeout_s: Optional[float] = None,
+    ) -> threading.Thread:
+        """Accept control connections until authenticated worker connects, server closes, or timeout expires."""
+        accept_deadline = time.monotonic() + (timeout_s if timeout_s is not None else self.startup_timeout_s)
+
+        def _accept_loop() -> None:
+            try:
+                while True:
+                    with self._lock:
+                        if self._ctrl_srv is not ctrl_srv:
+                            return
+                    if proc is not None and proc.poll() is not None:
+                        return
+                    remaining = accept_deadline - time.monotonic()
+                    if remaining <= 0:
+                        return
+                    try:
+                        ctrl_srv.settimeout(min(0.5, remaining))
+                        conn, _addr = ctrl_srv.accept()
+                    except socket.timeout:
+                        continue
+                    except OSError:
+                        return
+
+                    try:
+                        conn.settimeout(1.0)
+                        raw = conn.recv(256).decode("ascii", errors="ignore").strip()
+                    except OSError:
+                        raw = ""
+
+                    if raw and hmac.compare_digest(raw, ctrl_secret):
+                        try:
+                            conn.settimeout(None)
+                        except OSError:
+                            pass
+                        with self._lock:
+                            if self._ctrl_srv is ctrl_srv:
+                                self._ctrl_conn = conn
+                                try:
+                                    ctrl_srv.close()
+                                except OSError:
+                                    pass
+                                return
+                    try:
+                        conn.close()
+                    except OSError:
+                        pass
+            finally:
+                try:
+                    ctrl_srv.close()
+                except OSError:
+                    pass
+
+        thread = threading.Thread(target=_accept_loop, name="voxora-backend-ctrl", daemon=True)
+        thread.start()
+        return thread
 
     def query_json(self, path: str, *, authenticated: bool = False) -> Dict[str, Any]:
         if not self.base_url:
@@ -386,10 +499,31 @@ class DesktopBackendSupervisor:
         with self._lock:
             proc = self._proc
             job = self._job_handle
+            ctrl_srv = self._ctrl_srv
+            ctrl_conn = self._ctrl_conn
             self._proc = None
             self._job_handle = None
+            self._ctrl_srv = None
+            self._ctrl_conn = None
+            self._ctrl_secret = None
             self.base_url = None
             self.port = None
+
+            if ctrl_conn is not None:
+                try:
+                    ctrl_conn.sendall(b"SHUTDOWN\n")
+                except OSError:
+                    pass
+                try:
+                    ctrl_conn.close()
+                except OSError:
+                    pass
+            if ctrl_srv is not None:
+                try:
+                    ctrl_srv.close()
+                except OSError:
+                    pass
+
             if proc is not None:
                 descendants = []
                 try:
@@ -400,47 +534,83 @@ class DesktopBackendSupervisor:
                 except Exception:
                     descendants = []
 
-                _terminate_and_close_job(job)
-                if proc.poll() is None:
+                graceful_exit = False
+                if proc.poll() is None and ctrl_conn is not None:
                     try:
-                        proc.terminate()
                         proc.wait(timeout=timeout_s)
+                        graceful_exit = True
                     except subprocess.TimeoutExpired:
+                        graceful_exit = False
+                elif proc.poll() is not None:
+                    graceful_exit = True
+
+                # 2. Enforce Job Object & fallback termination if graceful shutdown did not finish in time
+                live_children = [c for c in descendants if c.is_running()]
+                if not graceful_exit or live_children:
+                    _terminate_and_close_job(job)
+                    if proc.poll() is None:
                         try:
-                            proc.kill()
+                            proc.terminate()
                             proc.wait(timeout=2.0)
+                        except subprocess.TimeoutExpired:
+                            try:
+                                proc.kill()
+                                proc.wait(timeout=2.0)
+                            except OSError:
+                                pass
                         except OSError:
                             pass
-                    except OSError:
-                        pass
-
-                for child in descendants:
-                    try:
-                        if child.is_running():
-                            child.kill()
-                        child.wait(timeout=2.0)
-                    except Exception:
-                        pass
+                    for child in descendants:
+                        try:
+                            if child.is_running():
+                                child.kill()
+                            child.wait(timeout=2.0)
+                        except Exception:
+                            pass
+                else:
+                    _close_job_handle_only(job)
             else:
-                _terminate_and_close_job(job)
+                _close_job_handle_only(job)
             self._close_log_handle_unlocked()
 
 
 class DesktopSessionBridge:
-    """Strictly allowlisted pywebview JS bridge exposing only the ephemeral session context."""
+    """Strictly allowlisted pywebview JS bridge exposing single-use ephemeral session context."""
 
     def __init__(self, session_token: str) -> None:
         self._session_token = session_token
+        self._consumed = False
+        self._lock = threading.Lock()
 
-    def get_session_context(self) -> Dict[str, str]:
-        """Return ephemeral desktop UI session token and application metadata (no FS/exec access)."""
-        return {
-            "token": self._session_token,
-            "appName": APP_NAME,
-            "appSubtitle": APP_SUBTITLE,
-            "appVersion": APP_VERSION,
-            "milestone": APP_MILESTONE,
-        }
+    def consume_bootstrap_token(self) -> Optional[str]:
+        """Consume the ephemeral session token once for Python-side window injection."""
+        with self._lock:
+            if self._consumed:
+                return None
+            self._consumed = True
+            return self._session_token
+
+    def get_session_context(self) -> Dict[str, Any]:
+        """Return ephemeral desktop UI session context once; subsequent calls cannot re-read token."""
+        with self._lock:
+            if self._consumed:
+                return {
+                    "token": "",
+                    "consumed": True,
+                    "appName": APP_NAME,
+                    "appSubtitle": APP_SUBTITLE,
+                    "appVersion": APP_VERSION,
+                    "milestone": APP_MILESTONE,
+                }
+            self._consumed = True
+            return {
+                "token": self._session_token,
+                "consumed": False,
+                "appName": APP_NAME,
+                "appSubtitle": APP_SUBTITLE,
+                "appVersion": APP_VERSION,
+                "milestone": APP_MILESTONE,
+            }
 
 
 class DesktopUIServer:
@@ -473,7 +643,7 @@ class DesktopUIServer:
         self.paths.ensure_dirs()
         scrub_list = [self.session_token]
         if self.backend is not None:
-            scrub_list.extend([self.backend.master_key, self.backend.api_key])
+            scrub_list.extend(self.backend._secrets_to_scrub())
         line = redact_sensitive_text(message, scrub_list)
         try:
             with open(self.desktop_log_path, "a", encoding="utf-8") as fh:
@@ -517,7 +687,7 @@ class DesktopUIServer:
 
         scrub = [self.session_token]
         if self.backend is not None:
-            scrub.extend([self.backend.master_key, self.backend.api_key])
+            scrub.extend(self.backend._secrets_to_scrub())
 
         return {
             "app": {
@@ -626,6 +796,18 @@ class _DesktopHTTPHandler(BaseHTTPRequestHandler):
         self._send_headers(status, "application/json; charset=utf-8", len(body))
         self.wfile.write(body)
 
+    def _is_host_allowed(self) -> bool:
+        hosts = self.headers.get_all("Host")
+        if not hosts or len(hosts) != 1:
+            return False
+        raw = hosts[0].strip().lower()
+        if not raw or any(ch.isspace() for ch in raw) or "@" in raw or "/" in raw:
+            return False
+        port = self.ui_server.port
+        if port is None:
+            return False
+        return raw in (f"127.0.0.1:{port}", f"localhost:{port}")
+
     def _is_session_authorized(self) -> bool:
         presented = (self.headers.get("X-Voxora-Session") or "").strip()
         if not presented:
@@ -651,6 +833,13 @@ class _DesktopHTTPHandler(BaseHTTPRequestHandler):
         self.wfile.write(data)
 
     def do_GET(self) -> None:  # noqa: N802
+        if not self._is_host_allowed():
+            self._send_json(
+                HTTPStatus.FORBIDDEN,
+                {"error": "FORBIDDEN_HOST", "detail": "Missing or disallowed HTTP Host header."},
+            )
+            return
+
         parsed = urlsplit(self.path)
         path = parsed.path
 

@@ -8,6 +8,7 @@
   <link rel="stylesheet" href="/styles.css" />
 </head>
 <body>
+  <a class="skip-link" href="#main-content">Skip to main content</a>
   <div class="app-shell">
     <aside class="sidebar" aria-label="Primary Navigation">
       <div class="brand-lockup">
@@ -19,7 +20,7 @@
       </div>
 
       <nav class="nav-list" id="nav-list">
-        <button type="button" class="nav-item active" data-route="dashboard">
+        <button type="button" class="nav-item active" data-route="dashboard" aria-current="page">
           <span class="nav-dot"></span><span>Dashboard</span>
         </button>
         <button type="button" class="nav-item" data-route="voice-studio">
@@ -86,7 +87,7 @@
         <span id="error-banner-text">Unable to reach local VOXORA session status.</span>
       </div>
 
-      <main class="content" id="main-content">
+      <main class="content" id="main-content" tabindex="-1">
         <!-- 1. Dashboard -->
         <section class="view active" id="view-dashboard" data-view="dashboard">
           <div class="hero-card">

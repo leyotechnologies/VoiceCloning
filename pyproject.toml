@@ -25,6 +25,9 @@ dependencies = [
 [project.scripts]
 voxora = "voxora_cli:main"
 
+[project.optional-dependencies]
+desktop = ["pywebview>=5.0"]
+
 [project.gui-scripts]
 voxora-desktop = "desktop.launcher:main"
 
