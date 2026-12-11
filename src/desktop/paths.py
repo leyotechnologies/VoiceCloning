@@ -6,18 +6,37 @@ from dataclasses import dataclass
 import os
 from pathlib import Path
 import shutil
+import stat
 from typing import Dict, Optional, Union
 
 ENV_DESKTOP_DATA_DIR = "VOXORA_DATA_DIR"
 
 
+def _is_reparse_or_symlink(path: Path) -> bool:
+    """Detect POSIX/Windows symlinks as well as Windows NTFS junctions and reparse points."""
+    if path.is_symlink():
+        return True
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return False
+    if stat.S_ISLNK(st.st_mode):
+        return True
+    reparse_attr = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0)
+    if reparse_attr and (getattr(st, "st_file_attributes", 0) & reparse_attr):
+        return True
+    if getattr(st, "st_reparse_tag", 0) != 0:
+        return True
+    return False
+
+
 def _assert_not_symlink_chain(path: Path) -> None:
-    """Reject symlinks on the target directory and any existing ancestor component."""
+    """Reject symlinks, NTFS junctions, and reparse points on target and ancestor components."""
     abs_path = Path(os.path.abspath(os.fspath(path)))
     for candidate in (abs_path, *abs_path.parents):
-        if candidate.is_symlink():
+        if _is_reparse_or_symlink(candidate):
             raise RuntimeError(
-                f"Symlink directories are not permitted in VOXORA desktop path chain: {candidate}"
+                f"Symlink/reparse-point directories are not permitted in VOXORA desktop path chain: {candidate}"
             )
 
 

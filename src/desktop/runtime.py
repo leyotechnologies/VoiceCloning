@@ -39,6 +39,21 @@ _ASSETS_DIR = Path(__file__).resolve().parent / "assets"
 _SRC_DIR = Path(__file__).resolve().parents[1]
 _ROOT_DIR = _SRC_DIR.parent
 
+# Deterministic production defaults applied after stripping all inherited VOXORA_* env overrides.
+DESKTOP_BACKEND_ENV_DEFAULTS: Dict[str, str] = {
+    "VOXORA_ENV": "production",
+    "VOXORA_HOST": "127.0.0.1",
+    "VOXORA_WORKERS": "1",
+    "WEB_CONCURRENCY": "1",
+    "UVICORN_WORKERS": "1",
+    "VOXORA_PRELOAD_MODEL": "0",
+    "VOXORA_MIN_FREE_VRAM_GB": "2.5",
+    "VOXORA_MIN_FREE_VRAM_LOADED_GB": "0.75",
+    "VOXORA_GPU_LOCK_TIMEOUT_S": "30.0",
+    "VOXORA_MAX_UPLOAD_MB": "25",
+    "VOXORA_WS12_EMOTION_ENABLED": "0",
+}
+
 _MIME_TYPES: Dict[str, str] = {
     ".html": "text/html; charset=utf-8",
     ".css": "text/css; charset=utf-8",
@@ -281,43 +296,24 @@ class DesktopBackendSupervisor:
 
     def _build_subprocess_env(self, port: int) -> Dict[str, str]:
         env = os.environ.copy()
-        # Scrub unintended inherited development/webhook overrides before applying approved desktop production config
-        scrub_exact = (
-            "VOXORA_CORS_ORIGINS",
-            "VOXORA_REQUIRE_GPU",
-            "VOXORA_LOG_LEVEL",
-            "VOXORA_WS_REQUIRE_ORIGIN",
-            "VOXORA_PUBLIC_BASE_URL",
-            "VOXORA_TRUSTED_PROXIES",
-            "VOXORA_RATE_LIMIT_PER_MIN",
-            "VOXORA_MAX_BATCH_ITEMS",
-            "VOXORA_MAX_LISTENING_LOG_BYTES",
-            "VOXORA_TWILIO_AUTH_TOKEN",
-            "VOXORA_TWILIO_VERIFY",
-            "VOXORA_TWILIO_OWNER_ID",
-        )
-        for key in scrub_exact:
+        # Strip ALL inherited VOXORA_* and worker overrides so no dev/webhook flags can leak in.
+        for key in [k for k in env if k.upper().startswith("VOXORA_")]:
             env.pop(key, None)
-        for key in [k for k in env if k.upper().startswith("VOXORA_ALEXA_")]:
+        for key in ("WEB_CONCURRENCY", "UVICORN_WORKERS"):
             env.pop(key, None)
 
-        # Enforce isolated %LOCALAPPDATA%\VOXORA storage/models/cache and loopback auth
+        # Preserve OS/Python/CUDA runtime variables while enforcing isolated desktop defaults.
         existing_pp = env.get("PYTHONPATH", "").strip()
         base_pp = f"{_SRC_DIR}{os.pathsep}{_ROOT_DIR}"
         env["PYTHONPATH"] = f"{base_pp}{os.pathsep}{existing_pp}" if existing_pp else base_pp
-        env["VOXORA_ENV"] = "production"
-        env["VOXORA_HOST"] = "127.0.0.1"
+        env.update(DESKTOP_BACKEND_ENV_DEFAULTS)
         env["VOXORA_PORT"] = str(port)
-        env["VOXORA_WORKERS"] = "1"
-        env["WEB_CONCURRENCY"] = "1"
-        env["UVICORN_WORKERS"] = "1"
         env["VOXORA_STORAGE_DIR"] = str(self.paths.storage_dir)
         env["VOXORA_OUTPUT_DIR"] = str(self.paths.outputs_dir)
         env["VOXORA_MODEL_DIR"] = str(self.paths.models_dir)
         env["HF_HOME"] = str(self.paths.hf_cache_dir)
         env["VOXORA_MASTER_KEY"] = self.master_key
         env["VOXORA_API_KEYS"] = f"desktop_user:{self.api_key}"
-        env["VOXORA_PRELOAD_MODEL"] = "0"
         return env
 
     def start(self) -> str:
@@ -330,8 +326,7 @@ class DesktopBackendSupervisor:
             port = _reserve_loopback_port()
             ctrl_srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
             ctrl_srv.bind(("127.0.0.1", 0))
-            ctrl_srv.listen(1)
-            ctrl_srv.settimeout(10.0)
+            ctrl_srv.listen(4)
             ctrl_port = int(ctrl_srv.getsockname()[1])
             ctrl_secret = generate_session_token()
 
@@ -367,22 +362,7 @@ class DesktopBackendSupervisor:
             self.port = port
             self.base_url = f"http://127.0.0.1:{port}"
 
-            def _accept_control() -> None:
-                try:
-                    conn, _addr = ctrl_srv.accept()
-                    conn.settimeout(2.0)
-                    raw = conn.recv(256).decode("ascii", errors="ignore").strip()
-                    if hmac.compare_digest(raw, ctrl_secret):
-                        conn.settimeout(None)
-                        with self._lock:
-                            if self._ctrl_srv is ctrl_srv:
-                                self._ctrl_conn = conn
-                                return
-                    conn.close()
-                except OSError:
-                    pass
-
-            threading.Thread(target=_accept_control, name="voxora-backend-ctrl", daemon=True).start()
+            self._start_control_accept_thread(ctrl_srv, ctrl_secret, proc)
 
         deadline = time.monotonic() + self.startup_timeout_s
         last_error = "Timed out waiting for /health."
@@ -393,7 +373,7 @@ class DesktopBackendSupervisor:
                         _read_redacted_log_tail(
                             self.backend_log_path,
                             max_lines=25,
-                            secrets_to_scrub=(self.master_key, self.api_key),
+                            secrets_to_scrub=self._secrets_to_scrub(),
                         )
                     )
                     self.stop()
@@ -413,13 +393,82 @@ class DesktopBackendSupervisor:
             _read_redacted_log_tail(
                 self.backend_log_path,
                 max_lines=25,
-                secrets_to_scrub=(self.master_key, self.api_key),
+                secrets_to_scrub=self._secrets_to_scrub(),
             )
         )
         self.stop()
         raise BackendStartupError(
             f"VOXORA backend did not become healthy within {self.startup_timeout_s:.1f}s ({last_error}).\n{tail}".strip()
         )
+
+    def _secrets_to_scrub(self) -> Tuple[str, ...]:
+        items: List[str] = [self.master_key, self.api_key]
+        if self._ctrl_secret:
+            items.append(self._ctrl_secret)
+        return tuple(items)
+
+    def _start_control_accept_thread(
+        self,
+        ctrl_srv: socket.socket,
+        ctrl_secret: str,
+        proc: Optional[subprocess.Popen[bytes]],
+        *,
+        timeout_s: Optional[float] = None,
+    ) -> threading.Thread:
+        """Accept control connections until authenticated worker connects, server closes, or timeout expires."""
+        accept_deadline = time.monotonic() + (timeout_s if timeout_s is not None else self.startup_timeout_s)
+
+        def _accept_loop() -> None:
+            try:
+                while True:
+                    with self._lock:
+                        if self._ctrl_srv is not ctrl_srv:
+                            return
+                    if proc is not None and proc.poll() is not None:
+                        return
+                    remaining = accept_deadline - time.monotonic()
+                    if remaining <= 0:
+                        return
+                    try:
+                        ctrl_srv.settimeout(min(0.5, remaining))
+                        conn, _addr = ctrl_srv.accept()
+                    except socket.timeout:
+                        continue
+                    except OSError:
+                        return
+
+                    try:
+                        conn.settimeout(1.0)
+                        raw = conn.recv(256).decode("ascii", errors="ignore").strip()
+                    except OSError:
+                        raw = ""
+
+                    if raw and hmac.compare_digest(raw, ctrl_secret):
+                        try:
+                            conn.settimeout(None)
+                        except OSError:
+                            pass
+                        with self._lock:
+                            if self._ctrl_srv is ctrl_srv:
+                                self._ctrl_conn = conn
+                                try:
+                                    ctrl_srv.close()
+                                except OSError:
+                                    pass
+                                return
+                    try:
+                        conn.close()
+                    except OSError:
+                        pass
+            finally:
+                try:
+                    ctrl_srv.close()
+                except OSError:
+                    pass
+
+        thread = threading.Thread(target=_accept_loop, name="voxora-backend-ctrl", daemon=True)
+        thread.start()
+        return thread
 
     def query_json(self, path: str, *, authenticated: bool = False) -> Dict[str, Any]:
         if not self.base_url:
@@ -594,7 +643,7 @@ class DesktopUIServer:
         self.paths.ensure_dirs()
         scrub_list = [self.session_token]
         if self.backend is not None:
-            scrub_list.extend([self.backend.master_key, self.backend.api_key])
+            scrub_list.extend(self.backend._secrets_to_scrub())
         line = redact_sensitive_text(message, scrub_list)
         try:
             with open(self.desktop_log_path, "a", encoding="utf-8") as fh:
@@ -638,7 +687,7 @@ class DesktopUIServer:
 
         scrub = [self.session_token]
         if self.backend is not None:
-            scrub.extend([self.backend.master_key, self.backend.api_key])
+            scrub.extend(self.backend._secrets_to_scrub())
 
         return {
             "app": {
