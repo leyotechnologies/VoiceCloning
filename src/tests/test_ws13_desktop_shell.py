@@ -2,13 +2,15 @@
 
 from __future__ import annotations
 
+import base64
 from html.parser import HTMLParser
 import os
 from pathlib import Path
-import re
+import socket
 import subprocess
 import sys
 import tempfile
+import tomllib
 import unittest
 from unittest.mock import MagicMock, patch
 
@@ -29,6 +31,7 @@ from desktop.runtime import (
     DesktopUIServer,
 )
 from desktop.security import generate_session_token, load_or_create_master_key, redact_sensitive_text
+from engine.exceptions.errors import ProfileEncryptionError
 
 
 class _StudioHTMLInspector(HTMLParser):
@@ -138,9 +141,15 @@ class TestWS13DesktopShell(unittest.TestCase):
     def test_js_bridge_minimal_and_ui_session_auth_and_demo_mode(self) -> None:
         bridge = DesktopSessionBridge(session_token="tok-123")
         public_methods = [m for m in dir(bridge) if not m.startswith("_")]
-        self.assertEqual(public_methods, ["get_session_context"])
+        self.assertEqual(public_methods, ["consume_bootstrap_token", "get_session_context"])
         ctx = bridge.get_session_context()
         self.assertEqual(ctx["token"], "tok-123")
+        self.assertFalse(ctx["consumed"])
+        # Single-use guard blocks subsequent token reads
+        ctx_repeat = bridge.get_session_context()
+        self.assertEqual(ctx_repeat["token"], "")
+        self.assertTrue(ctx_repeat["consumed"])
+        self.assertIsNone(bridge.consume_bootstrap_token())
 
         paths = resolve_desktop_paths(self.temp_dir).ensure_dirs()
         session_tok = generate_session_token()
@@ -187,7 +196,7 @@ class TestWS13DesktopShell(unittest.TestCase):
 
     def test_real_backend_startup_auth_and_clean_shutdown(self) -> None:
         paths = resolve_desktop_paths(self.temp_dir).ensure_dirs()
-        supervisor = DesktopBackendSupervisor(paths, startup_timeout_s=45.0)
+        supervisor = DesktopBackendSupervisor(paths, startup_timeout_s=60.0)
         api_url = supervisor.start()
         child_pids: list[int] = []
         try:
@@ -270,6 +279,164 @@ class TestWS13DesktopShell(unittest.TestCase):
         self.assertEqual(call_kw["min_size"], (1060, 680))
         self.assertTrue(call_kw["url"].startswith("http://127.0.0.1:"))
         self.assertIsInstance(call_kw["js_api"], DesktopSessionBridge)
+
+    def test_ws13_1_1_f01_host_header_and_f04_single_use_bootstrap(self) -> None:
+        paths = resolve_desktop_paths(self.temp_dir).ensure_dirs()
+        tok = generate_session_token()
+        ui_server = DesktopUIServer(paths, backend=None, session_token=tok)
+        url = ui_server.start()
+        port = ui_server.port
+        assert port is not None
+        try:
+            def _raw_get(path: str, headers_list: list[tuple[str, str]]) -> int:
+                lines = [f"GET {path} HTTP/1.1"] + [f"{k}: {v}" for k, v in headers_list] + ["Connection: close", "", ""]
+                payload = "\r\n".join(lines).encode("ascii")
+                with socket.create_connection(("127.0.0.1", port), timeout=3.0) as sock:
+                    sock.sendall(payload)
+                    resp_head = sock.recv(1024).decode("ascii", errors="replace")
+                return int(resp_head.splitlines()[0].split()[1])
+
+            # Disallowed / malformed / missing / duplicate Host headers rejected cleanly with 403
+            for bad_headers in (
+                [],
+                [("Host", "evil.attacker:80")],
+                [("Host", "app.voxora.local")],
+                [("Host", f"127.0.0.1")],
+                [("Host", "127.0.0.1:notaport")],
+                [("Host", f"127.0.0.1:{port + 1}")],
+                [("Host", f"127.0.0.1:{port}"), ("Host", f"localhost:{port}")],
+            ):
+                self.assertEqual(_raw_get("/", bad_headers), 403)
+                self.assertEqual(_raw_get("/desktop/api/status", [*bad_headers, ("X-Voxora-Session", tok)]), 403)
+
+            # Approved loopback and localhost Host values succeed consistently
+            for ok_host in (f"127.0.0.1:{port}", f"localhost:{port}"):
+                self.assertEqual(_raw_get("/", [("Host", ok_host)]), 200)
+                self.assertEqual(_raw_get("/desktop/api/status", [("Host", ok_host)]), 401)
+                self.assertEqual(
+                    _raw_get("/desktop/api/status", [("Host", ok_host), ("X-Voxora-Session", tok)]),
+                    200,
+                )
+        finally:
+            ui_server.stop()
+
+        # Verify single-use bridge when loaded event fires first
+        bridge2 = DesktopSessionBridge("tok-abc")
+        self.assertEqual(bridge2.consume_bootstrap_token(), "tok-abc")
+        self.assertIsNone(bridge2.consume_bootstrap_token())
+        self.assertTrue(bridge2.get_session_context()["consumed"])
+        self.assertEqual(bridge2.get_session_context()["token"], "")
+
+    def test_ws13_1_1_f02_deps_missing_pywebview_and_webview2_failure(self) -> None:
+        pyproject = tomllib.loads((_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+        self.assertIn("desktop", pyproject["project"]["optional-dependencies"])
+        self.assertTrue(any("pywebview>=5.0" in dep for dep in pyproject["project"]["optional-dependencies"]["desktop"]))
+        self.assertEqual(pyproject["project"]["scripts"]["voxora"], "voxora_cli:main")
+        self.assertEqual(pyproject["project"]["gui-scripts"]["voxora-desktop"], "desktop.launcher:main")
+
+        # 1. Missing pywebview triggers native error dialog cleanly without browser fallback
+        with patch.dict(sys.modules, {"webview": None}), patch("desktop.launcher._show_native_error") as err_box, patch("webbrowser.open") as wb:
+            rc = launch_desktop_app(data_dir=self.temp_dir)
+        self.assertEqual(rc, 1)
+        err_box.assert_called_once()
+        wb.assert_not_called()
+
+        # 2. Missing WebView2 runtime exception cleans up services and shows native error
+        fake_webview = MagicMock()
+        fake_webview.create_window.return_value = MagicMock()
+        fake_webview.start.side_effect = RuntimeError("WebView2 runtime not found")
+        with patch.dict(sys.modules, {"webview": fake_webview}), patch("desktop.launcher._show_native_error") as err_box, patch("webbrowser.open") as wb:
+            rc2 = launch_desktop_app(data_dir=self.temp_dir)
+        self.assertEqual(rc2, 1)
+        err_box.assert_called_once()
+        self.assertIn("WebView2", err_box.call_args.args[0])
+        wb.assert_not_called()
+
+    def test_ws13_1_1_f03_dpapi_corruption_preserves_key_file(self) -> None:
+        paths = resolve_desktop_paths(self.temp_dir).ensure_dirs()
+        key_file = paths.config_dir / "master_key.dpapi"
+        corrupted = b"corrupted-dpapi-blob-do-not-overwrite"
+        key_file.write_bytes(corrupted)
+
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("VOXORA_MASTER_KEY", None)
+            with self.assertRaises(ProfileEncryptionError) as ctx:
+                load_or_create_master_key(paths.config_dir)
+            self.assertIn("preserved untouched", str(ctx.exception))
+            self.assertEqual(key_file.read_bytes(), corrupted)
+
+            with patch("desktop.launcher._show_native_error") as err_box:
+                rc = launch_desktop_app(data_dir=self.temp_dir)
+            self.assertEqual(rc, 1)
+            err_box.assert_called_once()
+            self.assertEqual(key_file.read_bytes(), corrupted)
+
+    def test_ws13_1_1_f05_f06_shutdown_accessibility_env_scrub_and_symlinks(self) -> None:
+        # Accessibility & single-use JS token cleanup verified in static assets
+        html_text = (_ROOT / "src" / "desktop" / "ui" / "index.html").read_text(encoding="utf-8")
+        css_text = (_ROOT / "src" / "desktop" / "ui" / "styles.css").read_text(encoding="utf-8")
+        js_text = (_ROOT / "src" / "desktop" / "ui" / "app.js").read_text(encoding="utf-8")
+        self.assertIn('class="skip-link" href="#main-content"', html_text)
+        self.assertIn('aria-current="page"', html_text)
+        self.assertIn(":focus-visible", css_text)
+        self.assertIn(".skip-link", css_text)
+        self.assertIn("delete window.__voxoraBootstrapToken", js_text)
+        self.assertIn("aria-current", js_text)
+
+        # F06: Symlinked ancestor directory rejected even when target dir does not exist yet
+        real_parent = self.temp_dir / "real_parent"
+        real_parent.mkdir()
+        link_parent = self.temp_dir / "link_parent"
+        try:
+            os.symlink(real_parent, link_parent, target_is_directory=True)
+            with self.assertRaises(RuntimeError):
+                resolve_desktop_paths(link_parent / "VOXORA")
+        except OSError:
+            # Unprivileged Windows accounts without Developer Mode cannot create OS symlinks; verify via Path.is_symlink patch
+            with patch.object(Path, "is_symlink", autospec=True, side_effect=lambda p: p.name == "link_parent"):
+                with self.assertRaises(RuntimeError):
+                    resolve_desktop_paths(self.temp_dir / "link_parent" / "VOXORA")
+
+        # F06: Inherited dev/webhook flags scrubbed cleanly while production startup stays healthy
+        dirty_env = {
+            "VOXORA_DATA_DIR": str(self.temp_dir / "isolated_appdata"),
+            "VOXORA_REQUIRE_GPU": "1",
+            "VOXORA_ALEXA_SKILL_ID": "amzn1.ask.skill.dev",
+            "VOXORA_ALEXA_VERIFY": "1",
+            "VOXORA_CORS_ORIGINS": "*",
+        }
+        with patch.dict(os.environ, dirty_env, clear=False):
+            paths = resolve_desktop_paths().ensure_dirs()
+            sup = DesktopBackendSupervisor(paths, startup_timeout_s=60.0)
+            sub_env = sup._build_subprocess_env(8123)
+            self.assertNotIn("VOXORA_REQUIRE_GPU", sub_env)
+            self.assertNotIn("VOXORA_ALEXA_SKILL_ID", sub_env)
+            self.assertNotIn("VOXORA_ALEXA_VERIFY", sub_env)
+            self.assertNotIn("VOXORA_CORS_ORIGINS", sub_env)
+            self.assertEqual(sub_env["VOXORA_ENV"], "production")
+            url = sup.start()
+            proc = sup._proc
+            try:
+                with httpx.Client(timeout=3.0, trust_env=False) as client:
+                    # Because VOXORA_REQUIRE_GPU=1 was scrubbed, /ready returns 200 cleanly on CPU or GPU
+                    self.assertEqual(client.get(f"{url}/ready").status_code, 200)
+            finally:
+                sup.stop(timeout_s=5.0)
+            self.assertFalse(sup.is_running)
+            self.assertIsNotNone(proc)
+            self.assertEqual(proc.returncode, 0)  # Graceful exit code 0 via control socket
+
+        # F05: Forced fallback cleanup when a child ignores graceful shutdown
+        stub_sup = DesktopBackendSupervisor(paths, startup_timeout_s=5.0)
+        proc2 = subprocess.Popen(
+            [sys.executable, "-c", "import time; time.sleep(60)"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        stub_sup._proc = proc2
+        stub_sup.stop(timeout_s=0.3)
+        self.assertIsNotNone(proc2.poll())
 
 
 if __name__ == "__main__":

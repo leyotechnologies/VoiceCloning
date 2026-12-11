@@ -41,7 +41,13 @@
     setText("page-subtitle", meta[1]);
 
     document.querySelectorAll(".nav-item").forEach((btn) => {
-      btn.classList.toggle("active", btn.dataset.route === targetRoute);
+      const isActive = btn.dataset.route === targetRoute;
+      btn.classList.toggle("active", isActive);
+      if (isActive) {
+        btn.setAttribute("aria-current", "page");
+      } else {
+        btn.removeAttribute("aria-current");
+      }
     });
     document.querySelectorAll(".view").forEach((section) => {
       section.classList.toggle("active", section.dataset.view === targetRoute);
@@ -191,18 +197,26 @@
   }
 
   window.__voxoraBootstrapToken = function (token) {
+    if (sessionToken) {
+      delete window.__voxoraBootstrapToken;
+      return;
+    }
     if (typeof token === "string" && token.length > 0) {
       sessionToken = token;
+      delete window.__voxoraBootstrapToken;
       refreshStatus();
     }
   };
 
   async function initBridge() {
+    if (sessionToken) {
+      return;
+    }
     if (window.pywebview && window.pywebview.api && window.pywebview.api.get_session_context) {
       try {
         const ctx = await window.pywebview.api.get_session_context();
-        if (ctx && ctx.token) {
-          window.__voxoraBootstrapToken(ctx.token);
+        if (ctx && ctx.token && !ctx.consumed) {
+          window.__voxoraBootstrapToken && window.__voxoraBootstrapToken(ctx.token);
         }
       } catch (_err) {
         // Fallback relies on loaded event injection
@@ -223,6 +237,18 @@
     }
     navigateTo("dashboard");
     initBridge();
+    setTimeout(() => {
+      if (!sessionToken) {
+        const errBanner = document.getElementById("error-banner");
+        setText(
+          "error-banner-text",
+          "Desktop session token unavailable. Open VOXORA from the desktop application launcher."
+        );
+        if (errBanner) {
+          errBanner.classList.remove("hidden");
+        }
+      }
+    }, 2500);
   });
 
   window.addEventListener("pywebviewready", initBridge);

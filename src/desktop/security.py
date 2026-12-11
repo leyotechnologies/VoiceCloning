@@ -116,16 +116,34 @@ def load_or_create_master_key(config_dir: Path) -> str:
         raise ProfileEncryptionError(f"Symlink master key file rejected: {key_path}")
 
     if key_path.exists():
-        raw_token = unprotect_bytes(key_path.read_bytes()).decode("ascii").strip()
-        SecureStorage.parse_key_token(raw_token)
-        return raw_token
+        if not key_path.is_file():
+            raise ProfileEncryptionError(
+                f"Expected VOXORA encryption key file at '{key_path}', found non-file object."
+            )
+        try:
+            raw_token = unprotect_bytes(key_path.read_bytes()).decode("ascii").strip()
+            SecureStorage.parse_key_token(raw_token)
+            return raw_token
+        except ProfileEncryptionError:
+            raise
+        except (OSError, UnicodeDecodeError, RuntimeError) as exc:
+            raise ProfileEncryptionError(
+                f"Unable to unlock saved VOXORA encryption key at '{key_path}' ({exc}). "
+                "Existing encrypted profiles were preserved untouched; restore the original "
+                "Windows user account or backup key instead of overwriting this file."
+            ) from exc
 
-    new_token = base64.b64encode(os.urandom(32)).decode("ascii")
-    protected = protect_bytes(new_token.encode("ascii"))
-    tmp_path = config_dir / f"{_MASTER_KEY_FILE}.tmp.{os.getpid()}"
-    tmp_path.write_bytes(protected)
-    os.replace(tmp_path, key_path)
-    return new_token
+    try:
+        new_token = base64.b64encode(os.urandom(32)).decode("ascii")
+        protected = protect_bytes(new_token.encode("ascii"))
+        tmp_path = config_dir / f"{_MASTER_KEY_FILE}.tmp.{os.getpid()}"
+        tmp_path.write_bytes(protected)
+        os.replace(tmp_path, key_path)
+        return new_token
+    except (OSError, RuntimeError) as exc:
+        raise ProfileEncryptionError(
+            f"Unable to create DPAPI-protected encryption key at '{key_path}': {exc}"
+        ) from exc
 
 
 def redact_sensitive_text(text: str, extra_secrets: Iterable[str] = ()) -> str:
