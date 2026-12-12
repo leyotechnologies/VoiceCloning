@@ -1,9 +1,11 @@
 # VOXORA WS13.1 – WS13.2 — Desktop Shell, Synthesis & CI Notes
 
-**Integration Branch:** `feature/ws13-windows-desktop` (`996de184e27d4a85a1a1adb71bc3de96148462ef`, `PR #1` open)  
-**Verified History:** `12d956e` (`WS13.0`) -> `9eb8e07` (`WS13.1`) -> `3ce3c4a` (`WS13.1.1` F01–F06) -> `701bc79` (`WS13.1.2` R1–R3) -> `cb0545c` (`WS13.1.3` merge) -> `ebbcbe9` (`WS13.2`) -> `fec3dac` (`WS13.2` docs) -> `cdcce0d` (`fix/ws13-ci-cross-platform-tests`) -> `996de18` (merge to feature branch)  
+**Integration Branch:** `feature/ws13-windows-desktop` (`PR #1` open, not merged)  
+**Code / CI Reproduction Baseline:** `996de184e27d4a85a1a1adb71bc3de96148462ef`  
+**Documentation Reconciliation Commit:** `a24aa413cbb3b79cefe045c511c111b26b0dd4c9` *(followed by legacy Excel archiving & consistency commit at branch tip)*  
+**Verified History:** `12d956e` (`WS13.0`) -> `9eb8e07` (`WS13.1`) -> `3ce3c4a` (`WS13.1.1` F01–F06) -> `701bc79` (`WS13.1.2` R1–R3) -> `cb0545c` (`WS13.1.3` merge) -> `ebbcbe9` (`WS13.2`) -> `fec3dac` (`WS13.2` docs) -> `cdcce0d` (`fix/ws13-ci-cross-platform-tests`) -> `996de18` (code/CI merge) -> `a24aa41` (docs reconciliation)  
 **`master` Baseline:** `ac8bbb8c35b6561145982a9d953346764518475d` (untouched)  
-**Milestones Completed:** `WS13.0`, `WS13.1` (`–WS13.1.3`), `WS13.2`, CI Remediation & WSL2 Reproduction (`WS13.2-WSL`) · **Remaining:** `WS13.2-FIX`, `WS13.3–WS13.7`  
+**Milestones Completed:** `WS13.0`, `WS13.1` (`–WS13.1.3`), `WS13.2`, CI Remediation, WSL2 Reproduction (`WS13.2-WSL`) & Docs/Tracker Reconciliation (`WS13.2-DOC`) · **Remaining:** `WS13.2-FIX`, `WS13.2-VAL`, `WS13.3–WS13.7`  
 
 ## Architecture Implemented
 - **Desktop Window Shell (`pywebview` + Windows WebView2):** [src/desktop/launcher.py](file:///D:/Claude/VOXORA/src/desktop/launcher.py) initializes a branded `1320x840` window (`min_size=(1060, 680)`) titled **VOXORA — AI Voice Studio** using custom icon assets ([voxora.ico](file:///D:/Claude/VOXORA/src/desktop/assets/voxora.ico), [voxora.png](file:///D:/Claude/VOXORA/src/desktop/assets/voxora.png), [voxora_mark.svg](file:///D:/Claude/VOXORA/src/desktop/assets/voxora_mark.svg)). Missing `pywebview` (`[project.optional-dependencies] desktop` in [pyproject.toml](file:///D:/Claude/VOXORA/pyproject.toml)) or Edge WebView2 runtime errors display a Windows native error dialog without browser fallback.

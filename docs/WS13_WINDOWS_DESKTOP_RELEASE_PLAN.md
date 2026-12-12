@@ -2,9 +2,9 @@
 
 **Workstream:** `WS13 — VOXORA — AI Voice Studio (Friend Review Edition)`  
 **Initial Planning Phase:** `WS13.0 — Architecture Audit & Release Planning` (`12d956e`, `2026-12-11`)  
-**Current Implementation Status (`2026-12-12`):** `WS13.0–WS13.2` + Cross-Platform CI Remediation completed on `feature/ws13-windows-desktop` (`996de184e27d4a85a1a1adb71bc3de96148462ef`); `WS13.2-FIX` (`voxora doctor --json` `omnivoice.__spec__` guard), `WS13.3–WS13.7`, and PR #1 merge remain **pending**  
+**Current Implementation Status (`2026-12-12`):** `WS13.0–WS13.2`, Cross-Platform CI Remediation (`996de184e27d4a85a1a1adb71bc3de96148462ef`), WSL2 investigation (`WS13.2-WSL`), and docs/tracker reconciliation (`a24aa413cbb3b79cefe045c511c111b26b0dd4c9`) completed on `feature/ws13-windows-desktop`; `WS13.2-FIX` (`voxora doctor --json` `omnivoice.__spec__` guard), `WS13.2-VAL`, `WS13.3–WS13.7`, and PR #1 merge remain **pending**  
 **Repository:** `D:\Claude\VOXORA`  
-**Feature Branch:** `feature/ws13-windows-desktop` (`996de184e27d4a85a1a1adb71bc3de96148462ef`)  
+**Feature Branch:** `feature/ws13-windows-desktop` (**Code / CI reproduction baseline:** `996de184e27d4a85a1a1adb71bc3de96148462ef`; **Documentation reconciliation commit:** `a24aa413cbb3b79cefe045c511c111b26b0dd4c9`)  
 **Verified `master` Baseline:** `ac8bbb8c35b6561145982a9d953346764518475d`  
 **Target Operating System:** Windows 10 / Windows 11 (x64), non-technical end users (no Python, Git, VS Code, or terminal required)  
 

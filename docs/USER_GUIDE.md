@@ -1,6 +1,6 @@
 # VOXORA User Guide (`T9.5` Draft — Reconciled through `WS13.2`)
 
-Welcome to **VOXORA**, a privacy-first local voice cloning assistant for **Tamil (`ta`), English (`en`), Tanglish (`ta-en`)**, and experimental multilingual speech. Current development branch: `feature/ws13-windows-desktop` (`996de184e27d4a85a1a1adb71bc3de96148462ef`, PR #1 open pending Ubuntu CLI `doctor` CI fix; **not yet production-ready**).
+Welcome to **VOXORA**, a privacy-first local voice cloning assistant for **Tamil (`ta`), English (`en`), Tanglish (`ta-en`)**, and experimental multilingual speech. Current development branch: `feature/ws13-windows-desktop` (**code/CI reproduction baseline:** `996de184e27d4a85a1a1adb71bc3de96148462ef`; **documentation reconciliation commit:** `a24aa413cbb3b79cefe045c511c111b26b0dd4c9`; **`master` baseline:** `ac8bbb8c35b6561145982a9d953346764518475d`; PR #1 open pending Ubuntu CLI `doctor` CI fix; **not yet production-ready**).
 
 ---
 

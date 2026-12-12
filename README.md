@@ -4,7 +4,7 @@ Welcome! **VOXORA** is an AI voice-cloning tool that runs on your own computer.
 You give it a short, clear recording of someone's voice (with their permission), and it can speak new written sentences in that same voice.
 
 > **Current Status (Pre-Push Reconciliation — WS13.2 + Ubuntu WSL2 Investigation):** Core engine, multilingual text layer (`ta`, `en`, `ta-en`), WS11 security/consent hardening, WebSocket streaming (`2.31 s` TTFA), Web PWA Dashboard, canonical WS12.1.2 8-label emotion contract (schema-only; automated emotion recognition & expressive synthesis pending `WS12.2–WS12.6`), and **WS13.2 OmniVoice Windows Desktop Studio** (`pywebview` + Voice Studio zero-shot synthesis, playback & export) implemented.  
-> **Active Integration Branch & Head:** `feature/ws13-windows-desktop` @ `996de184e27d4a85a1a1adb71bc3de96148462ef` · **`master` baseline:** `ac8bbb8c35b6561145982a9d953346764518475d` · **PR #1:** Open (`not merged`, gated on Ubuntu CI remediation) · Canonical tracker: [`docs/VOXORA_Project_Tracker.csv`](docs/VOXORA_Project_Tracker.csv) *(Note: [`docs/VOXORA_Project_Tracker.xlsx`](docs/VOXORA_Project_Tracker.xlsx) is an unmaintained `2026-12-02` Stage 1C workbook snapshot).*  
+> **Branch & Commit Baselines:** Active integration branch `feature/ws13-windows-desktop` (**Code / CI reproduction baseline:** `996de184e27d4a85a1a1adb71bc3de96148462ef`; **Documentation reconciliation commit:** `a24aa413cbb3b79cefe045c511c111b26b0dd4c9`, followed by legacy workbook archiving/consistency update at branch tip; **`master` baseline:** `ac8bbb8c35b6561145982a9d953346764518475d`; **PR #1:** Open, not merged) · **Canonical tracker:** [`docs/VOXORA_Project_Tracker.csv`](docs/VOXORA_Project_Tracker.csv) · **Archived legacy Excel snapshot:** [`docs/archive/VOXORA_Project_Tracker_legacy_2026-12-02.xlsx`](docs/archive/VOXORA_Project_Tracker_legacy_2026-12-02.xlsx) ([`docs/archive/README.md`](docs/archive/README.md)).  
 > **Verified Test & CI Status (`2026-12-12`):**
 > - **Windows Dev `.venv` (`pytest -m "not gpu"`):** `181 passed, 1 skipped, 5 deselected, 4 subtests passed` in sandbox (`test_windows_native_ntfs_junction_rejection` requires non-sandboxed NTFS junction permissions; `2/2` Windows-native DPAPI + live junction tests passed unsandboxed). Live GPU run (`pytest -m gpu`): `5 passed` in prior WS13.2 run (`pre_commit_check.py`: `154 files checked`, `compileall`, `node --check` passed).
 > - **GitHub Actions PR #1 (`run 48956163403` on `996de18`):** `windows-desktop-checks` **passed** on `windows-latest`; `offline-checks` **failed** on `ubuntu-latest`.
@@ -61,7 +61,7 @@ flowchart LR
 | **Santhosh** | Core Stages `0–1C`, `WS1–WS9` engineering implementation, evaluation scripts & benchmarks, initial docs & `WS13.0` planning |
 | **Gokul / Santhosh** | GitHub repository creation and starter baseline setup (`T0.1`) |
 | **Engineering & Independent Audits** | `WS10` stabilization (`1d91ed6`), `WS11.1–WS11.3` security hardening (`fe9afa9`), `WS12.1–WS12.1.2` emotion contract (`ac8bbb8`), `WS13.1–WS13.2` desktop shell, synthesis integration & CI split (`996de18`) |
-| **Sandy (Project Owner)** | Project governance, approvals (`OWN-1..4` & `T0.2` PR #1 pending), and local WSL2 Ubuntu 24.04.5 LTS CI reproduction isolating `test_cli_keygen_doctor_serve_and_local_watermark_check` (`omnivoice.__spec__ is None`) on `996de18` |
+| **Sandy (Project Owner)** | Project governance, approvals (`OWN-1..4` & `T0.2` PR #1 pending), Ubuntu 24.04.5 LTS WSL2 installation, CI environment provisioning (`voxora`, `Python 3.11.18`), isolated checkout (`996de18`) & dependency installation (`requirements-ci.txt`), Ubuntu CI failure reproduction (`1 failed, 179 passed, 2 skipped, 5 deselected`), root-cause identification (`voxora doctor --json` / `omnivoice.__spec__ is None`), and documentation reconciliation & tracker/archive updates (`a24aa41`) |
 
 ---
 
@@ -72,7 +72,7 @@ flowchart LR
 
 ## What Has Been Built vs What Remains Next
 
-### Built on `feature/ws13-windows-desktop` (`996de18`)
+### Built on `feature/ws13-windows-desktop` (Code Baseline `996de18`)
 1. **Working Voice Cloning Engine (`src/engine/`):** Generates `24 kHz` mono PCM-16 WAV audio (`0.125–0.425` warm RTF on RTX 4050 6 GB after `torch.inference_mode()` speedup), with AES-256-GCM encrypted profile storage, `VOXORA_MASTER_KEY` rotation, consent scopes, and immediate revocation deletion receipts.
 2. **Security, Single-Worker Lock & Webhooks (`WS11`, `fe9afa9`):** Per-user profile ownership & legacy quarantine, spoken third-party consent anti-replay challenges & fail-closed checks across HTTP/SDK/adapter, Alexa X.509 CA/SSRF checks, Twilio reverse-proxy HMAC validation, WebSocket single-use tickets + `Origin` checks, OS-level `SingleWorkerFileLock`, and spread-LSB provenance watermarks.
 3. **API, Web Dashboard, CLI & SDK (`WS4`, `WS8`, `WS10`):** FastAPI server, `/dashboard` PWA + live voice agent barge-in, `/listening-test` UI, `voxora` CLI, `VoxoraClient` / `AsyncVoxoraClient`, and Docker setup.

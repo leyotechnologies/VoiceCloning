@@ -2,7 +2,7 @@
 
 This step-by-step guide walks you through setting up, testing, and launching VOXORA (including the WS13.2 Windows Desktop Studio) on a clean development machine.
 
-> **Current Reconciled Baseline (`2026-12-12`):** Branch `feature/ws13-windows-desktop` · Commit `996de184e27d4a85a1a1adb71bc3de96148462ef` (`master`: `ac8bbb8c35b6561145982a9d953346764518475d`, PR #1 open / blocked on Ubuntu CI doctor fix)
+> **Current Reconciled Baselines (`2026-12-12`):** Branch `feature/ws13-windows-desktop` · **Code / CI reproduction baseline:** `996de184e27d4a85a1a1adb71bc3de96148462ef` · **Documentation reconciliation commit:** `a24aa413cbb3b79cefe045c511c111b26b0dd4c9` *(followed by Excel archive/consistency commit at branch tip)* · **`master` baseline:** `ac8bbb8c35b6561145982a9d953346764518475d` (PR #1 open / blocked on Ubuntu CI doctor fix)
 
 ---
 

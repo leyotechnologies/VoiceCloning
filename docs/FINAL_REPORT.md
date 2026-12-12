@@ -1,6 +1,6 @@
 # VOXORA Project Engineering Report (`FINAL_REPORT.md` — `T9.4` Draft)
 
-**Historical Baseline Date:** 2026-12-07 · **Reconciled Status Addendum:** 2026-12-12 (`feature/ws13-windows-desktop` @ `996de184e27d4a85a1a1adb71bc3de96148462ef`, `master` @ `ac8bbb8c35b6561145982a9d953346764518475d`) · **Target Hardware:** NVIDIA GeForce RTX 4050 Laptop GPU (`5.997 GiB` VRAM), Windows 11, Python `3.11.9`, PyTorch `2.8.0+cu128`, OmniVoice `0.2.1`
+**Historical Baseline Date:** 2026-12-07 · **Reconciled Status Addendum:** 2026-12-12 (`feature/ws13-windows-desktop` — code/CI reproduction baseline `996de184e27d4a85a1a1adb71bc3de96148462ef`, documentation reconciliation `a24aa413cbb3b79cefe045c511c111b26b0dd4c9`, `master` baseline `ac8bbb8c35b6561145982a9d953346764518475d`) · **Target Hardware:** NVIDIA GeForce RTX 4050 Laptop GPU (`5.997 GiB` VRAM), Windows 11, Python `3.11.9`, PyTorch `2.8.0+cu128`, OmniVoice `0.2.1`
 
 ---
 
@@ -33,7 +33,7 @@ Since the initial `T9.4` report, the repository advanced through three verified 
 3. **`WS13.0–WS13.2` Windows Desktop Studio & Ubuntu WSL2 CI Investigation (`996de18` on `feature/ws13-windows-desktop`, PR #1 open):**
    - Built `pywebview` (WebView2) desktop shell, DPAPI key management, NTFS junction/reparse path isolation under `%LOCALAPPDATA%\VOXORA`, retry-safe control shutdown socket, strict `Host`/`VOXORA_*` hardening (`cb0545c`), and `POST /synthesize/zero-shot` Voice Studio integration (`ebbcbe9`).
    - Added cross-platform CI test isolation (`cdcce0d` -> `996de18`): GitHub PR #1 `windows-desktop-checks` (`windows-latest`) **passed** (`run 48956163403`), while `offline-checks` (`ubuntu-latest`) **failed**.
-   - **Sandy (`Project Owner`)** reproduced the exact `996de18` Ubuntu CI failure inside WSL2 `Ubuntu 24.04.5 LTS` (`Python 3.11.18`, `requirements-ci.txt` CPU PyTorch): **`1 failed, 179 passed, 2 skipped, 5 deselected, 4 subtests passed`** — isolating `test_cli_keygen_doctor_serve_and_local_watermark_check` failing on `voxora doctor --json` with `ValueError: omnivoice.__spec__ is None` because `collect_doctor_report()` ([src/voxora_cli.py](file:///D:/Claude/VOXORA/src/voxora_cli.py#L81)) does not guard `importlib.util.find_spec("omnivoice")` when the test stub has `__spec__ = None`.
+   - **Sandy (`Project Owner`)** installed `Ubuntu 24.04.5 LTS` on WSL2, provisioned the isolated CI environment (`voxora` non-root user, `Python 3.11.18`, system packages), checked out an isolated copy of `996de184e27d4a85a1a1adb71bc3de96148462ef`, installed `requirements-ci.txt` (CPU PyTorch) + dev packages, reproduced the exact Ubuntu failure (**`1 failed, 179 passed, 2 skipped, 5 deselected, 4 subtests passed`**), identified the root cause (`test_cli_keygen_doctor_serve_and_local_watermark_check` failing on `voxora doctor --json` with `ValueError: omnivoice.__spec__ is None` at `importlib.util.find_spec("omnivoice")` in [src/voxora_cli.py](file:///D:/Claude/VOXORA/src/voxora_cli.py#L81)), and completed documentation/tracker reconciliation (`a24aa413cbb3b79cefe045c511c111b26b0dd4c9`).
 
 ### Remaining Gate Requirements Before Controlled Beta / Release
 1. Implement `omnivoice.__spec__` fix (`WS13.2-FIX`) + regression test, achieve green Ubuntu & Windows CI on PR #1 (`WS13.2-VAL`), and merge PR #1 into `master`.
