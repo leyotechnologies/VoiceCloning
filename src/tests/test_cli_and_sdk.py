@@ -378,26 +378,32 @@ class TestVoxoraSDKAndCLI(unittest.TestCase):
 
     def test_cli_keygen_doctor_serve_and_local_watermark_check(self) -> None:
         buf = io.StringIO()
-        with contextlib.redirect_stdout(buf):
+        err_buf = io.StringIO()
+        with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(err_buf):
             rc = voxora_cli.main(["keygen", "--raw"])
-        self.assertEqual(rc, 0)
+        self.assertEqual(rc, 0, err_buf.getvalue())
         key = buf.getvalue().strip()
         self.assertEqual(len(base64.b64decode(key)), 32)
 
         buf = io.StringIO()
-        with contextlib.redirect_stdout(buf):
+        err_buf = io.StringIO()
+        with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(err_buf):
             rc = voxora_cli.main(["doctor", "--json"])
-        self.assertEqual(rc, 0)
+        self.assertEqual(rc, 0, f"doctor stdout={buf.getvalue()!r} stderr={err_buf.getvalue()!r}")
         report = json.loads(buf.getvalue())
-        self.assertTrue(report["ok"])
+        self.assertTrue(report["ok"], report)
         self.assertTrue(report["environment"]["master_key_valid_aes256"])
 
-        with patch("uvicorn.run") as mock_run:
-            rc = voxora_cli.main(["serve", "--host", "0.0.0.0", "--port", "9000", "--preload"])
-        self.assertEqual(rc, 0)
-        mock_run.assert_called_once()
-        self.assertEqual(mock_run.call_args.kwargs["port"], 9000)
-        self.assertEqual(os.environ.get("VOXORA_PRELOAD_MODEL"), "1")
+        with patch.dict(os.environ, {}, clear=False):
+            for k in ("VOXORA_ENV", "VOXORA_WORKERS", "WEB_CONCURRENCY", "UVICORN_WORKERS", "VOXORA_PRELOAD_MODEL"):
+                os.environ.pop(k, None)
+            serve_err = io.StringIO()
+            with patch("uvicorn.run") as mock_run, contextlib.redirect_stderr(serve_err):
+                rc = voxora_cli.main(["serve", "--host", "0.0.0.0", "--port", "9000", "--preload"])
+            self.assertEqual(rc, 0, serve_err.getvalue())
+            mock_run.assert_called_once()
+            self.assertEqual(mock_run.call_args.kwargs["port"], 9000)
+            self.assertEqual(os.environ.get("VOXORA_PRELOAD_MODEL"), "1")
 
         # Local watermark-check pass & fail
         marked_path = Path(self.temp_dir) / "marked.wav"
@@ -407,9 +413,10 @@ class TestVoxoraSDKAndCLI(unittest.TestCase):
         unmarked_path.write_bytes(self.clean_24k)
 
         buf = io.StringIO()
-        with contextlib.redirect_stdout(buf):
+        err_buf = io.StringIO()
+        with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(err_buf):
             rc_ok = voxora_cli.main(["watermark-check", str(marked_path), "--local", "--json"])
-        self.assertEqual(rc_ok, 0)
+        self.assertEqual(rc_ok, 0, f"stdout={buf.getvalue()!r} stderr={err_buf.getvalue()!r}")
         self.assertTrue(json.loads(buf.getvalue())["verified"])
 
         buf = io.StringIO()
