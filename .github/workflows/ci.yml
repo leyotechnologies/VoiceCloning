@@ -36,8 +36,44 @@ jobs:
       - name: Lint syntax & imports (ruff)
         run: ruff check src evaluation scripts --select E9,F63,F7,F82
 
+      - name: Compile Python sources
+        run: python -m compileall -q src evaluation scripts
+
+      - name: Check desktop JavaScript syntax
+        run: node --check src/desktop/ui/app.js
+
       - name: Run non-GPU pytest suite
         run: python -m pytest -m "not gpu" src/tests -v
 
       - name: Run unittest discover (GPU tests auto-skipped)
         run: python -m unittest discover -s src/tests -t . -v
+
+  windows-desktop-checks:
+    runs-on: windows-latest
+    env:
+      PYTHONPATH: ".;src"
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Block sensitive/binary artifacts
+        run: python scripts/pre_commit_check.py --all
+
+      - name: Install dependencies (Windows desktop offline suite)
+        run: |
+          python -m pip install --upgrade pip
+          pip install --extra-index-url https://download.pytorch.org/whl/cpu -r requirements-ci.txt -r requirements-dev.txt "pywebview>=5.0" psutil
+
+      - name: Compile Python sources
+        run: python -m compileall -q src evaluation scripts
+
+      - name: Check desktop JavaScript syntax
+        run: node --check src/desktop/ui/app.js
+
+      - name: Run Windows desktop shell and synthesis tests (non-GPU)
+        run: python -m pytest -m "not gpu" src/tests/test_ws13_desktop_shell.py src/tests/test_ws13_desktop_synthesis.py -v

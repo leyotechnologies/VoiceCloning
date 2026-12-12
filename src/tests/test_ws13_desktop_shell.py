@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import base64
+from contextlib import ExitStack
 from html.parser import HTMLParser
 import os
 from pathlib import Path
+import shutil
 import socket
 import stat
 import subprocess
@@ -33,8 +35,35 @@ from desktop.runtime import (
     DesktopSessionBridge,
     DesktopUIServer,
 )
-from desktop.security import generate_session_token, load_or_create_master_key, redact_sensitive_text
+from desktop.security import (
+    generate_session_token,
+    load_or_create_master_key,
+    protect_bytes,
+    redact_sensitive_text,
+    unprotect_bytes,
+)
 from engine.exceptions.errors import ProfileEncryptionError
+
+
+_FAKE_DPAPI_PREFIX = b"VOXORA_TEST_DPAPI_V1:"
+
+
+def _test_fake_protect(data: bytes) -> bytes:
+    """Deterministic reversible ciphertext for non-Windows unit tests only (never used in production)."""
+    encoded = base64.b64encode(bytes(b ^ 0xA5 for b in data))
+    return _FAKE_DPAPI_PREFIX + encoded
+
+
+def _test_fake_unprotect(cipher_blob: bytes) -> bytes:
+    """Decrypt deterministic test blob or fail with RuntimeError on malformed/corrupt payloads."""
+    if not cipher_blob.startswith(_FAKE_DPAPI_PREFIX):
+        raise RuntimeError("Mock DPAPI CryptUnprotectData failed (invalid blob header).")
+    raw_b64 = cipher_blob[len(_FAKE_DPAPI_PREFIX) :]
+    try:
+        decoded = base64.b64decode(raw_b64, validate=True)
+    except Exception as exc:
+        raise RuntimeError(f"Mock DPAPI CryptUnprotectData failed ({exc}).") from exc
+    return bytes(b ^ 0xA5 for b in decoded)
 
 
 class _StudioHTMLInspector(HTMLParser):
@@ -60,10 +89,14 @@ class _StudioHTMLInspector(HTMLParser):
 class TestWS13DesktopShell(unittest.TestCase):
     def setUp(self) -> None:
         self.temp_dir = Path(tempfile.mkdtemp(prefix="voxora_ws13_"))
+        self._stack = ExitStack()
+        if sys.platform != "win32":
+            # Isolate Windows DPAPI on Linux/macOS CI using deterministic non-plaintext test mocks
+            self._stack.enter_context(patch("desktop.security.protect_bytes", side_effect=_test_fake_protect))
+            self._stack.enter_context(patch("desktop.security.unprotect_bytes", side_effect=_test_fake_unprotect))
 
     def tearDown(self) -> None:
-        import shutil
-
+        self._stack.close()
         shutil.rmtree(self.temp_dir, ignore_errors=True)
 
     def test_paths_isolation_dpapi_and_log_redaction(self) -> None:
@@ -205,9 +238,12 @@ class TestWS13DesktopShell(unittest.TestCase):
         try:
             self.assertTrue(api_url.startswith("http://127.0.0.1:"))
             self.assertTrue(supervisor.is_running)
-            import psutil
+            try:
+                import psutil
+            except ImportError:
+                psutil = None
 
-            if supervisor._proc is not None and psutil.pid_exists(supervisor._proc.pid):
+            if psutil is not None and supervisor._proc is not None and psutil.pid_exists(supervisor._proc.pid):
                 child_pids = [c.pid for c in psutil.Process(supervisor._proc.pid).children(recursive=True)]
 
             with httpx.Client(timeout=3.0, trust_env=False) as client:
@@ -230,8 +266,9 @@ class TestWS13DesktopShell(unittest.TestCase):
         self.assertFalse(supervisor.is_running)
         self.assertIsNotNone(proc)
         self.assertIsNotNone(proc.poll())  # Zero orphaned shim process left behind
-        for cpid in child_pids:
-            self.assertFalse(psutil.pid_exists(cpid))  # Zero orphaned venv child worker left behind
+        if psutil is not None:
+            for cpid in child_pids:
+                self.assertFalse(psutil.pid_exists(cpid))  # Zero orphaned venv child worker left behind
 
         # Headless desktop end-to-end smoke reuses the same isolated storage dir cleanly after lock release
         self.assertEqual(run_headless_smoke(data_dir=self.temp_dir), 0)
@@ -342,6 +379,9 @@ class TestWS13DesktopShell(unittest.TestCase):
             rc = launch_desktop_app(data_dir=self.temp_dir)
         self.assertEqual(rc, 1)
         err_box.assert_called_once()
+        self.assertIn("Desktop Shell Unavailable", err_box.call_args.args[0])
+        self.assertIn("pywebview", err_box.call_args.args[1])
+        self.assertIn("pip install .[desktop]", err_box.call_args.args[1])
         wb.assert_not_called()
 
         # 2. Missing WebView2 runtime exception cleans up services and shows native error
@@ -353,6 +393,8 @@ class TestWS13DesktopShell(unittest.TestCase):
         self.assertEqual(rc2, 1)
         err_box.assert_called_once()
         self.assertIn("WebView2", err_box.call_args.args[0])
+        self.assertIn("Microsoft Edge WebView2", err_box.call_args.args[1])
+        self.assertIn("Evergreen Runtime", err_box.call_args.args[1])
         wb.assert_not_called()
 
     def test_ws13_1_1_f03_dpapi_corruption_preserves_key_file(self) -> None:
@@ -448,22 +490,23 @@ class TestWS13DesktopShell(unittest.TestCase):
         self.assertFalse(_is_reparse_or_symlink(ordinary))
         self.assertTrue(paths.config_dir.is_dir())
 
-        # 2. Live NTFS directory junction rejected when Windows permissions allow mklink /J
-        target_dir = self.temp_dir / "outside_target"
-        target_dir.mkdir()
-        junction_dir = self.temp_dir / "junction_appdata"
-        mk = subprocess.run(
-            ["cmd", "/c", "mklink", "/J", str(junction_dir), str(target_dir)],
-            capture_output=True,
-            text=True,
-        )
-        if mk.returncode == 0 and junction_dir.exists():
-            self.assertTrue(_is_reparse_or_symlink(junction_dir))
-            with self.assertRaises(RuntimeError):
-                resolve_desktop_paths(junction_dir / "VOXORA")
-            with patch.dict(os.environ, {"VOXORA_DATA_DIR": str(junction_dir / "VOXORA")}, clear=False):
+        # 2. Live NTFS directory junction rejected on Windows when mklink /J permissions allow
+        if sys.platform == "win32":
+            target_dir = self.temp_dir / "outside_target"
+            target_dir.mkdir()
+            junction_dir = self.temp_dir / "junction_appdata"
+            mk = subprocess.run(
+                ["cmd", "/c", "mklink", "/J", str(junction_dir), str(target_dir)],
+                capture_output=True,
+                text=True,
+            )
+            if mk.returncode == 0 and junction_dir.exists():
+                self.assertTrue(_is_reparse_or_symlink(junction_dir))
                 with self.assertRaises(RuntimeError):
-                    resolve_desktop_paths()
+                    resolve_desktop_paths(junction_dir / "VOXORA")
+                with patch.dict(os.environ, {"VOXORA_DATA_DIR": str(junction_dir / "VOXORA")}, clear=False):
+                    with self.assertRaises(RuntimeError):
+                        resolve_desktop_paths()
 
         # 3. Independently verify Python 3.11 Windows junction/reparse attributes even when is_symlink() is False
         fake_anc = (self.temp_dir / "mock_junction").resolve(strict=False)
@@ -594,6 +637,65 @@ class TestWS13DesktopShell(unittest.TestCase):
             "VOXORA_UNEXPECTED_DEV_FLAG",
         ):
             self.assertNotIn(blocked, child_env)
+
+    def test_production_dpapi_fails_closed_when_unavailable(self) -> None:
+        paths = resolve_desktop_paths(self.temp_dir).ensure_dirs()
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("VOXORA_MASTER_KEY", None)
+            with patch(
+                "desktop.security.protect_bytes",
+                side_effect=RuntimeError("DPAPI encryption is only available on Windows hosts."),
+            ):
+                with self.assertRaises(ProfileEncryptionError) as ctx:
+                    load_or_create_master_key(paths.config_dir)
+                self.assertIn("Unable to create DPAPI-protected encryption key", str(ctx.exception))
+
+
+@unittest.skipUnless(sys.platform == "win32", "Native Windows DPAPI and NTFS junction integration tests")
+class TestWS13WindowsNativeIntegration(unittest.TestCase):
+    """Windows-native integration tests exercising unmocked CryptProtectData and NTFS junctions."""
+
+    def setUp(self) -> None:
+        self.temp_dir = Path(tempfile.mkdtemp(prefix="voxora_win_native_"))
+
+    def tearDown(self) -> None:
+        shutil.rmtree(self.temp_dir, ignore_errors=True)
+
+    def test_windows_native_dpapi_roundtrip_and_corrupt_key_preservation(self) -> None:
+        raw = b"native-dpapi-roundtrip-secret"
+        encrypted = protect_bytes(raw)
+        self.assertNotEqual(encrypted, raw)
+        self.assertEqual(unprotect_bytes(encrypted), raw)
+
+        paths = resolve_desktop_paths(self.temp_dir).ensure_dirs()
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("VOXORA_MASTER_KEY", None)
+            k1 = load_or_create_master_key(paths.config_dir)
+            k2 = load_or_create_master_key(paths.config_dir)
+            self.assertEqual(k1, k2)
+
+            key_file = paths.config_dir / "master_key.dpapi"
+            corrupt = b"corrupt-native-dpapi-payload"
+            key_file.write_bytes(corrupt)
+            with self.assertRaises(ProfileEncryptionError) as ctx:
+                load_or_create_master_key(paths.config_dir)
+            self.assertIn("preserved untouched", str(ctx.exception))
+            self.assertEqual(key_file.read_bytes(), corrupt)
+
+    def test_windows_native_ntfs_junction_rejection(self) -> None:
+        target_dir = self.temp_dir / "target"
+        target_dir.mkdir()
+        junction_dir = self.temp_dir / "junction"
+        mk = subprocess.run(
+            ["cmd", "/c", "mklink", "/J", str(junction_dir), str(target_dir)],
+            capture_output=True,
+            text=True,
+        )
+        if mk.returncode != 0 or not junction_dir.exists():
+            self.skipTest(f"NTFS junction creation not permitted in current environment: {mk.stderr.strip()}")
+        self.assertTrue(_is_reparse_or_symlink(junction_dir))
+        with self.assertRaises(RuntimeError):
+            resolve_desktop_paths(junction_dir / "VOXORA")
 
 
 if __name__ == "__main__":
