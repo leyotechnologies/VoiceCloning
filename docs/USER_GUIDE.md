@@ -4,7 +4,36 @@ Welcome to **VOXORA**, a privacy-first local voice cloning assistant for **Tamil
 
 ---
 
-## 1. Quick Start
+## 1. Quick Start — Windows Desktop Studio (WS13.2) vs Web Server
+
+### Option A: Windows Desktop Application (`VOXORA — AI Voice Studio`)
+Follow [`docs/SETUP.md`](SETUP.md) (`Python 3.11.9`, `.venv`, `pip install .[desktop]`, Edge WebView2 Runtime, and external **CC-BY-NC** OmniVoice weights at `%LOCALAPPDATA%\VOXORA\models\OmniVoice`), then launch from an activated `.venv`:
+
+```powershell
+# Method 1 — Windowless desktop script:
+pythonw scripts/launch_voxora_desktop.pyw
+
+# Method 2 — GUI entrypoint:
+voxora-desktop
+```
+
+#### Desktop Capabilities Implemented in WS13.2
+- **Truthful Runtime & Demo Mode Reporting:** Displays live GPU (`CUDA` / VRAM), backend health, and local `%LOCALAPPDATA%\VOXORA\models\OmniVoice` weight availability (`VOXORA_REQUIRE_LOCAL_WEIGHTS=1` prevents accidental auto-downloads). When CUDA or weights are missing, VOXORA reports Demo Mode honestly and blocks inference instead of claiming CPU synthesis works.
+- **Voice Studio — Reference WAV Zero-Shot Synthesis:** Upload a clean `5–60 s` uncompressed WAV (`>= 16 kHz`, PCM_16 or IEEE float, `<= 25 MB`), optionally add a matching reference transcript, and check the mandatory ownership & synthesis consent confirmation (`subject_type=self`, `tts_synthesis` scope). Stateless third-party cloning is rejected; enrolled authorized profiles can also be selected from the backend dropdown.
+- **Multilingual & Delivery Controls:** Supports **English (`en`)**, **Tamil (`ta`)**, and **Tanglish (`ta-en`)** (with optional text normalization/transliteration and `-18 dBFS` loudness normalization), speaking speed (`0.5x–2.0x`), and **`normal`** or native **`whisper`** delivery styles.
+- **AppData Output Storage, Playback & Export:** Generated `24 kHz` mono WAV files are saved in `%LOCALAPPDATA%\VOXORA\outputs` (never inside installation folders), played via authenticated in-app controls in **Voice Studio** and **Audio Library**, and exported with **Download / Export WAV**.
+
+#### Pending Desktop Milestones (`WS13.3–WS13.6` — Not Complete Yet)
+- Full **Voice Profiles** enrollment/CRUD & spoken-consent UI (`WS13.3`)
+- Guided **Model Manager** setup/SHA-256 weight import (`WS13.3`)
+- Automated text/audio emotion detection (`WS12.2–WS12.6`; **Emotion Studio** currently exposes the WS12.1.2 canonical 8-label contract only)
+- Interactive WebView2 GUI testing across clean Windows 10/11 PCs and `VOXORA_Setup.exe` Inno Setup packaging (`WS13.5–WS13.6`)
+
+> **Troubleshooting Desktop Launch:** Inspect `%LOCALAPPDATA%\VOXORA\logs\desktop.log` and `backend.log`, verify Microsoft Edge WebView2 Runtime + `pip install .[desktop]`, or run `python src/desktop/launcher.py --headless-smoke`.
+
+---
+
+### Option B: CLI / FastAPI Web Dashboard (`/dashboard`)
 1. Follow [`docs/SETUP.md`](SETUP.md) to activate `.venv` and set `VOXORA_MASTER_KEY`.
 2. Start the server:
    ```powershell

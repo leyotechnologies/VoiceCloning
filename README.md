@@ -3,8 +3,9 @@
 Welcome! **VOXORA** is an AI voice-cloning tool that runs on your own computer.  
 You give it a short, clear recording of someone's voice (with their permission), and it can speak new written sentences in that same voice.
 
-> **Current Status:** Full engine, multilingual text layer, security/watermarking, WebSocket streaming (`2.31 s` TTFA), Web PWA Dashboard, integrations, and evaluation reports complete (**`55 / 73` tasks — `75%`**).  
-> **Snapshot Date:** `2026-12-07` · **Target Deadline:** `2026-12-13` · Full tracker: [`docs/VOXORA_Project_Tracker.xlsx`](docs/VOXORA_Project_Tracker.xlsx) / [`docs/VOXORA_Project_Tracker.csv`](docs/VOXORA_Project_Tracker.csv).
+> **Current Handover Status (WS13.2):** Core engine, multilingual text layer (`ta`, `en`, `ta-en`), security/watermarking, WebSocket streaming (`2.31 s` TTFA), Web PWA Dashboard, canonical WS12.1.2 8-label emotion contract, and **WS13.2 OmniVoice Windows Desktop Studio** (`pywebview` + Voice Studio synthesis/playback/export) implemented.  
+> **Branch & Commit:** `feature/ws13-windows-desktop` @ `ebbcbe9c51de1f152b551461c827c2bf01d3e0be` (Snapshot Date: `2026-12-12`) · Full tracker: [`docs/VOXORA_Project_Tracker.xlsx`](docs/VOXORA_Project_Tracker.xlsx) / [`docs/VOXORA_Project_Tracker.csv`](docs/VOXORA_Project_Tracker.csv).  
+> **Reported WS13.2 Verification Results (Development Workstation):** `179 passed, 5 deselected` non-GPU tests (`pytest -m "not gpu"`), `5 passed` in previously reported GPU run (`pytest -m gpu`), `154 files checked` hygiene, Python `compileall` passed, JS syntax (`node --check`) passed. Interactive Edge WebView2 GUI validation, clean Windows 10/11 machine testing, and installer packaging (`VOXORA_Setup.exe`) remain **pending** (`WS13.3–WS13.6`).
 
 ---
 
@@ -13,8 +14,8 @@ You give it a short, clear recording of someone's voice (with their permission),
 ### Overall Progress Bars
 | Metric | Visual Progress | Count |
 | :--- | :--- | :--- |
-| **Tracker Tasks Completed** | `███████████████░░░░░` **75%** | **55 / 73** tasks done (`18` awaiting human recordings, keys, listeners, or external host tools!) |
-| **Engineering & Integration Suites** | `████████████████████` **100%** | **101 / 101** offline + **4 / 4** live GPU tests (**`105 / 105`** passing) |
+| **Tracker Tasks Completed** | `█████████████████░░░` **WS13.2** | Core engine/WS0–WS9 + WS11–WS12.1.2 + **WS13.0–WS13.2** Desktop Synthesis (`WS13.3–WS13.7` & human datasets remaining) |
+| **Reported Offline & Integration Suites** | `████████████████████` **100%** | **`179 passed, 5 deselected`** non-GPU + **`5 passed`** previously reported GPU run (`compileall`, JS syntax & `154`-file hygiene passed; clean-PC & interactive GUI pending) |
 
 ### Visual Stage Map
 ```mermaid
@@ -110,42 +111,58 @@ Repository link: **https://github.com/leyotechnologies/VoiceCloning**
 ## How to Set Up & Run on Your Computer
 
 ### Step 1: Install Python & Project Libraries
-Make sure **Python 3.11** is installed, then open a terminal inside the `VoiceCloning` folder and run:
+Make sure **Python 3.11.9** (on **Windows 10/11** for desktop app use) is installed, then open PowerShell inside the `VoiceCloning` folder and run:
 
 ```powershell
+git checkout feature/ws13-windows-desktop
 python -m venv .venv
 .\.venv\Scripts\Activate.ps1
 pip install -r requirements.txt -r requirements-dev.txt
+pip install .[desktop]
 ```
-*(In plain words: `.venv` creates a clean private workspace just for this project so its packages don't mess up other Python apps on your PC.)*
+*(In plain words: `.venv` isolates project dependencies, and `pip install .[desktop]` installs the optional `pywebview>=5.0` desktop shell package.)*
 
-### Step 2: Run the Quick Safety Tests (Works Right Away!)
-Even without a heavy graphics card or downloading the AI model, you can verify everything works:
+### Step 2: Run Verification Checks
+Even without an NVIDIA GPU or model weights, you can run the offline checks:
 ```powershell
-python -m pytest src/tests -v
+python scripts/pre_commit_check.py --all
+python -m compileall -q src evaluation scripts
+python -m pytest -m "not gpu" src/tests -v
 ```
-You should see **`78 passed`** (`4 deselected` GPU tests).
+Reported WS13.2 verification results on the development workstation: **`179 passed, 5 deselected`** non-GPU tests, **`154 files checked`** hygiene, Python compilation passed, JavaScript syntax (`node --check src/desktop/ui/app.js`) passed, and **`5 passed`** in the previously reported GPU run (`python -m pytest -m gpu src/tests -v`). These reflect dev-host runs only and do not guarantee clean-PC compatibility across every Windows 10/11 system.
 
-### Step 3: Set Up Real Voice Generation (Needs NVIDIA GPU + Model Files)
-Large AI model weights and audio files are **not** stored on GitHub (they are gigabytes in size and private). To run live speech generation:
+### Step 3: Set Up OmniVoice Model Weights (External Only — CC-BY-NC)
+Model weights are **external**, are **not bundled** with VOXORA, and are subject to **CC-BY-NC** licensing restrictions (verify applicable license terms before any commercial use or redistribution):
 
-1. **Download the AI Model:** Put the `OmniVoice` model folder inside `models/OmniVoice/`.
-2. **Create Your Own Private Lock Key:** Run this helper to generate a random password key used to lock saved voices:
+1. **Desktop App Model Location:** Place the `OmniVoice` model folder (`config.json`, `model.safetensors`, tokenizer files) at `%LOCALAPPDATA%\VOXORA\models\OmniVoice`.
+   - Desktop mode enforces `VOXORA_REQUIRE_LOCAL_WEIGHTS=1` so unintended automatic weight downloads never occur when weights are absent.
+2. **CLI / API / GPU Test Location:** Place the local weights at `models/OmniVoice/` (unless overriding `VOXORA_MODEL_DIR`), and generate your encryption key:
    ```powershell
    python scripts/gen_key.py
    ```
-   Copy the printed value and set it in your terminal (never commit or share this key!):
-   ```powershell
-   $env:VOXORA_MASTER_KEY = "paste-your-generated-key-here"
-   ```
-3. **Add a Sample Voice File (for GPU tests):** Place a clean 5–20 second `.wav` voice recording at `test_samples/librispeech/reference.wav`.
-4. **Run the Live AI Tests (optional):**
-   ```powershell
-   python -m pytest -m gpu src/tests -v
-   ```
-   You should see **`4 passed`**.
+   Copy the printed value into `$env:VOXORA_MASTER_KEY` or `.env` (never commit secrets or weights).
+3. **Sample Audio for Live GPU Tests (optional):** Place a clean `5–20 s` `.wav` recording at `test_samples/librispeech/reference.wav`.
 
-### Step 4: Start the Voice Server (CLI or Uvicorn)
+### Step 4: Launch VOXORA Windows Desktop App (`VOXORA — AI Voice Studio`)
+Requires **Windows 10/11**, **Microsoft Edge WebView2 Runtime** (Evergreen Runtime), an active `.venv`, `pip install .[desktop]`, and an **NVIDIA CUDA GPU (`>= 6 GB` VRAM)** for live synthesis (CPU synthesis is unsupported; Demo Mode explains missing GPU/weights honestly):
+
+```powershell
+.\.venv\Scripts\Activate.ps1
+# Option 1 (windowless launcher script):
+pythonw scripts/launch_voxora_desktop.pyw
+# Option 2 (installed GUI entrypoint):
+voxora-desktop
+```
+
+**Implemented in WS13.2 Desktop Studio:** Reference WAV zero-shot synthesis (requiring explicit ownership & consent confirmation), English (`en`), Tamil (`ta`), and Tanglish (`ta-en`) synthesis, `normal` and `whisper` delivery styles, speaking speed slider (`0.5x–2.0x`), WAV saving to `%LOCALAPPDATA%\VOXORA\outputs`, in-app Voice Studio & Audio Library playback/export, and live GPU/missing-model status reporting.  
+**Still pending (`WS13.3–WS13.6`):** Full Voice Profiles CRUD UI, guided Model Manager weight setup/checksum verification, automated emotion recognition (`WS12.2–WS12.6`), interactive Edge WebView2 GUI testing across clean Windows 10/11 PCs, and Inno Setup `VOXORA_Setup.exe` installer packaging.
+
+**Diagnosing desktop launch failures:** Check `%LOCALAPPDATA%\VOXORA\logs\desktop.log` and `backend.log`, verify `WebView2` / `pywebview` (`pip install .[desktop]`), or run a non-GUI loopback check:
+```powershell
+python src/desktop/launcher.py --headless-smoke
+```
+
+### Step 5: Start the Voice Server (CLI or Uvicorn)
 You can install the local package and `voxora` CLI entrypoint (without re-resolving pinned deps):
 ```powershell
 pip install --no-deps --no-build-isolation -e .
@@ -229,7 +246,8 @@ docker compose up --build -d
 
 | Folder / File | What's Inside (Plain English) | On GitHub? |
 | :--- | :--- | :--- |
-| `src/api/` | Web server & endpoints where requests arrive (`/profiles`, `/synthesize`, `/ready`, `/health`) | Yes |
+| `src/api/` | Web server & endpoints where requests arrive (`/profiles`, `/synthesize`, `/synthesize/zero-shot`, `/ready`, `/health`) | Yes |
+| `src/desktop/` | Windows `pywebview` desktop shell, loopback studio API proxy, DPAPI key safety & dark Studio UI (`WS13.1–WS13.2`) | Yes |
 | `src/engine/` | The brain: AI model connector, voice storage encryption, GPU memory safety | Yes |
 | `src/voxora_client.py` | Sync (`VoxoraClient`) & async (`AsyncVoxoraClient`) Python SDK | Yes |
 | `src/voxora_cli.py` | `voxora` CLI tool (`serve`, `keygen`, `doctor`, `health`, `profile`, `clone`, `batch`, `rewrite`, `watermark-check`) | Yes |
