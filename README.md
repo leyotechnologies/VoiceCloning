@@ -3,9 +3,13 @@
 Welcome! **VOXORA** is an AI voice-cloning tool that runs on your own computer.  
 You give it a short, clear recording of someone's voice (with their permission), and it can speak new written sentences in that same voice.
 
-> **Current Handover Status (WS13.2):** Core engine, multilingual text layer (`ta`, `en`, `ta-en`), security/watermarking, WebSocket streaming (`2.31 s` TTFA), Web PWA Dashboard, canonical WS12.1.2 8-label emotion contract, and **WS13.2 OmniVoice Windows Desktop Studio** (`pywebview` + Voice Studio synthesis/playback/export) implemented.  
-> **Branch & Commit:** `feature/ws13-windows-desktop` @ `ebbcbe9c51de1f152b551461c827c2bf01d3e0be` (Snapshot Date: `2026-12-12`) · Full tracker: [`docs/VOXORA_Project_Tracker.xlsx`](docs/VOXORA_Project_Tracker.xlsx) / [`docs/VOXORA_Project_Tracker.csv`](docs/VOXORA_Project_Tracker.csv).  
-> **Reported WS13.2 Verification Results (Development Workstation):** `179 passed, 5 deselected` non-GPU tests (`pytest -m "not gpu"`), `5 passed` in previously reported GPU run (`pytest -m gpu`), `154 files checked` hygiene, Python `compileall` passed, JS syntax (`node --check`) passed. Interactive Edge WebView2 GUI validation, clean Windows 10/11 machine testing, and installer packaging (`VOXORA_Setup.exe`) remain **pending** (`WS13.3–WS13.6`).
+> **Current Status (Pre-Push Reconciliation — WS13.2 + Ubuntu WSL2 Investigation):** Core engine, multilingual text layer (`ta`, `en`, `ta-en`), WS11 security/consent hardening, WebSocket streaming (`2.31 s` TTFA), Web PWA Dashboard, canonical WS12.1.2 8-label emotion contract (schema-only; automated emotion recognition & expressive synthesis pending `WS12.2–WS12.6`), and **WS13.2 OmniVoice Windows Desktop Studio** (`pywebview` + Voice Studio zero-shot synthesis, playback & export) implemented.  
+> **Active Integration Branch & Head:** `feature/ws13-windows-desktop` @ `996de184e27d4a85a1a1adb71bc3de96148462ef` · **`master` baseline:** `ac8bbb8c35b6561145982a9d953346764518475d` · **PR #1:** Open (`not merged`, gated on Ubuntu CI remediation) · Canonical tracker: [`docs/VOXORA_Project_Tracker.csv`](docs/VOXORA_Project_Tracker.csv) *(Note: [`docs/VOXORA_Project_Tracker.xlsx`](docs/VOXORA_Project_Tracker.xlsx) is an unmaintained `2026-12-02` Stage 1C workbook snapshot).*  
+> **Verified Test & CI Status (`2026-12-12`):**
+> - **Windows Dev `.venv` (`pytest -m "not gpu"`):** `181 passed, 1 skipped, 5 deselected, 4 subtests passed` in sandbox (`test_windows_native_ntfs_junction_rejection` requires non-sandboxed NTFS junction permissions; `2/2` Windows-native DPAPI + live junction tests passed unsandboxed). Live GPU run (`pytest -m gpu`): `5 passed` in prior WS13.2 run (`pre_commit_check.py`: `154 files checked`, `compileall`, `node --check` passed).
+> - **GitHub Actions PR #1 (`run 48956163403` on `996de18`):** `windows-desktop-checks` **passed** on `windows-latest`; `offline-checks` **failed** on `ubuntu-latest`.
+> - **Ubuntu 24.04.5 LTS WSL2 Reproduction (`Sandy`, exact `996de18` + `Python 3.11.18` + `requirements-ci.txt`):** `1 failed, 179 passed, 2 skipped, 5 deselected, 4 subtests passed` — reproduced the exact remaining Ubuntu blocker in `test_cli_keygen_doctor_serve_and_local_watermark_check`: `importlib.util.find_spec("omnivoice")` raises `ValueError: omnivoice.__spec__ is None` when running `voxora doctor --json` with the CI test stub.  
+> **Pending Before Release / PR #1 Merge:** CLI `doctor` `omnivoice.__spec__` fix + regression test, green Ubuntu & Windows CI reruns, PR #1 review & merge into `master`, `WS13.3` Voice Profiles CRUD, `WS13.4` Audio Library / Model Manager completion, `WS13.5` `VOXORA_Setup.exe` packaging, `WS13.6` clean-machine Windows validation, `WS12.2–WS12.6` emotion models, and human listening evaluations (`T7.2`). **Not yet production-ready.**
 
 ---
 
@@ -14,56 +18,50 @@ You give it a short, clear recording of someone's voice (with their permission),
 ### Overall Progress Bars
 | Metric | Visual Progress | Count |
 | :--- | :--- | :--- |
-| **Tracker Tasks Completed** | `█████████████████░░░` **WS13.2** | Core engine/WS0–WS9 + WS11–WS12.1.2 + **WS13.0–WS13.2** Desktop Synthesis (`WS13.3–WS13.7` & human datasets remaining) |
-| **Reported Offline & Integration Suites** | `████████████████████` **100%** | **`179 passed, 5 deselected`** non-GPU + **`5 passed`** previously reported GPU run (`compileall`, JS syntax & `154`-file hygiene passed; clean-PC & interactive GUI pending) |
+| **Milestone Progress** | `█████████████████░░░` **WS13.2** | `Stages 0–1C`, `WS3`, `WS10–WS11`, `WS12.1.2` contract & `WS13.0–WS13.2` desktop synthesis complete (`WS13.2` CI doctor fix, `WS13.3–WS13.7`, `WS12.2–WS12.6` & human listening studies remaining) |
+| **Offline & Cross-Platform Validation** | `███████████████████░` **179/180** Linux · **181/182** Win | **Windows `.venv`:** `181 passed, 1 skipped, 5 deselected` (`2/2` Windows-native unsandboxed) · **PR #1 GitHub Actions:** Windows job passed; Ubuntu failing · **Ubuntu 24.04.5 LTS WSL2 (`Sandy`):** `1 failed, 179 passed, 2 skipped, 5 deselected` (`omnivoice.__spec__ is None`) |
 
 ### Visual Stage Map
 ```mermaid
 flowchart LR
-    S0["Stage 0: Setup (Done)"] --> S1["Stage 1/1B: Baseline (Done)"]
-    S1 --> S1C["Stage 1C: Real Engine (Done)"]
-    S1C --> S2["Stage 2: Eval & Hard Calib (Done)"]
-    S2 --> S3["Stage 3: Streaming (Done)"]
-    S3 --> S4["Stage 4: TA/EN/Tanglish (Done)"]
-    S4 --> S5["Stage 5: Exp 004/006/008 (Done)"]
-    S5 --> S6["Stage 6: Speed & Controls (Speed Done)"]
-    S6 --> S7["Stage 7: Agent, PWA, Twilio/Alexa (Done)"]
-    S7 --> S8["Stage 8: Human Study (UI & Analysis Done)"]
-    S8 --> S9["Stage 9: Final Report & User Guide"]
+    S["Stages 0-1C & WS10\nEngine, API, CLI, SDK (Done)"] --> WS11["WS11: P0 Security & Lock\nMerged fe9afa9 (Done)"]
+    WS11 --> WS12["WS12.1.2: 8-Label Contract\nMerged ac8bbb8 (Done)"]
+    WS12 --> WS13["WS13.0-WS13.2: Desktop Shell\n& Synthesis 996de18 (Done)"]
+    WS13 --> FIX["WS13.2 CI Fix & PR #1 Merge\n(Ubuntu doctor blocked)"]
+    FIX --> UI["WS13.3-WS13.6: Profiles CRUD,\nModel Mgr, Setup.exe & Clean PC"]
+    UI --> REL["WS12.2-WS12.6 & T7.2:\nEmotion Models & Human Eval"]
 
-    style S0 fill:#2ecc71,stroke:#1e8449,color:#ffffff
-    style S1 fill:#2ecc71,stroke:#1e8449,color:#ffffff
-    style S1C fill:#2ecc71,stroke:#1e8449,color:#ffffff
-    style S2 fill:#2ecc71,stroke:#1e8449,color:#ffffff
-    style S3 fill:#2ecc71,stroke:#1e8449,color:#ffffff
-    style S4 fill:#2ecc71,stroke:#1e8449,color:#ffffff
-    style S5 fill:#2ecc71,stroke:#1e8449,color:#ffffff
-    style S7 fill:#2ecc71,stroke:#1e8449,color:#ffffff
-    style S6 fill:#f39c12,stroke:#b9770e,color:#ffffff
-    style S8 fill:#f39c12,stroke:#b9770e,color:#ffffff
+    style S fill:#2ecc71,stroke:#1e8449,color:#ffffff
+    style WS11 fill:#2ecc71,stroke:#1e8449,color:#ffffff
+    style WS12 fill:#2ecc71,stroke:#1e8449,color:#ffffff
+    style WS13 fill:#2ecc71,stroke:#1e8449,color:#ffffff
+    style FIX fill:#e74c3c,stroke:#922b21,color:#ffffff
+    style UI fill:#f39c12,stroke:#b9770e,color:#ffffff
+    style REL fill:#64748b,stroke:#334155,color:#ffffff
 ```
 
 ### Workstream Progress Breakdown
-| Workstream / Stage | Goal (Plain English) | Progress | Status |
-| :--- | :--- | :--- | :--- |
-| **Stages 0, 1, 1C** | Core engine, 5x speed fix, AES-256 profiles, GPU tests | `██████████` **100%** | **Done** (`Santhosh`) |
-| **WS0 (GitHub & CI)** | Repo, setup guide, CI checks, pre-commit hook (`4 / 6`) | `███████░░░` **67%** | **Active** (`Gokul / Santhosh`; awaits branch protection & 2nd PC test) |
-| **WS1 (Quality Checks)** | Metrics, hard `8kHz`/`10dB` calibration (`ECAPA 0.00% EER`), naturalness proxy (`4 / 5`) | `████████░░` **80%** | **Active** (`Santhosh`; `T1.1` awaits `OWN-1` real Tamil audio) |
-| **WS2 (Tamil & Tanglish)** | Registry, 100+ normalizer, 55+ Tanglish, code-switch, lexicon, multilang (`6 / 8`) | `████████░░` **75%** | **Active** (`Santhosh`; `T2.2` & `T2.7` await `OWN-4` & live key) |
-| **WS3 (Security & Queue)** | Auth, rate limits, QC gate, key rotation, spoken consent, OOM test, watermark (`11 / 11`) | `██████████` **100%** | **Done** (`Santhosh`) |
-| **WS4 (Streaming & Speed)** | WebSocket/HTTP streaming (`2.31s` TTFA), preload, 2k chars, 8kHz u-law (`6 / 7`) | `█████████░` **86%** | **Active** (`Santhosh`; MP3/Opus awaits host `ffmpeg`) |
-| **WS5 (Speed & Emotion)** | OmniVoice audit + verified `speed_ratio` (`2 / 4`; emotional cloning awaits clips) | `█████░░░░░` **50%** | **Active** (`Santhosh`) |
-| **WS6 (Experiments)** | Ref length `5-30s`, clean/noise/phone, text ablation & `RESULTS.md` (`4 / 7`) | `██████░░░░` **57%** | **Active** (`Santhosh`; rest need `OWN-1` / 2nd TTS) |
-| **WS7 (Human Study)** | Blind `/listening-test` UI & `analyze_listening.py` CI/chart tool (`2 / 3`) | `███████░░░` **67%** | **Active** (`Santhosh`; awaits `OWN-4` 15 listeners) |
-| **WS8 (Apps & Agent)** | Whisper ASR, Mic+Barge-in Agent, PWA Dashboard, Alexa & Twilio 8kHz (`6 / 7`) | `█████████░` **86%** | **Active** (`Santhosh`; Gemini key needed for live chat) |
-| **WS9 (Final Docs)** | Architecture, Licenses, Privacy, User Guide & Final Report (`4 / 5`) | `████████░░` **80%** | **Active** (`Santhosh`; release video/`v0.1.0` final) |
+| Workstream / Milestone | Scope & Current State | Status |
+| :--- | :--- | :--- |
+| **Stages 0–1C & WS10** | Core OmniVoice adapter (`5x` speed fix), AES-256 profiles, FastAPI platform, `/dashboard` PWA, CLI (`voxora`), SDK, Docker (`1d91ed6`) | **COMPLETED** (`Santhosh` / `Engineering`) |
+| **WS1 (Quality Checks)** | Metrics (`evaluation/metrics.py`), `ECAPA 0.00%` hard EER calibration, naturalness proxy (`T1.2–T1.5` done; `T1.1` awaits `OWN-1` Tamil audio) | **IN PROGRESS** |
+| **WS2 (Tamil & Tanglish)** | Registry (`ta`, `en`, `ta-en`), `100+` normalizer, `55+` Tanglish transliteration, code-switch & lexicon done; `T2.2` review & `T2.7` live key pending | **IN PROGRESS** |
+| **WS3–WS4 (Security & Streaming)** | Rate limits, spoken consent, OOM guard, watermarking, WebSocket/HTTP streaming (`2.31s` TTFA), 2k chars, 8kHz u-law, loudness norm | **COMPLETED** *(host `ffmpeg` required for live MP3/Opus)* |
+| **WS5–WS7 (Controls & Study)** | `speed_ratio` (`0.8x–1.25x`), `exp_004/006/008`, `/listening-test` & `analyze_listening.py` done; multi-emotion (`WS12.2+`), Tanglish exp (`T6.3`), `OWN-4` listeners (`T7.2`) pending | **IN PROGRESS / BLOCKED** |
+| **WS8–WS9 (Apps & Docs)** | Whisper ASR, Web Voice Agent, Alexa & Twilio webhooks, Architecture, Licenses, Privacy, User Guide & Final Report reconciled (`T8.2` live key & `T9.5` v0.1.0 release pending) | **IN PROGRESS** |
+| **WS11 (Security Hardening)** | P0 isolation, consent anti-replay, third-party gate, Alexa CA/SSRF, Twilio proxy HMAC, WS Origin & OS single-worker lock merged (`fe9afa9`) | **COMPLETED** |
+| **WS12 (Emotion Intelligence)** | Canonical **8-label taxonomy** + frozen Pydantic contract + override/disagreement rules merged (`ac8bbb8`); classifiers, fusion & expressive synthesis (`WS12.2–WS12.6`) not started | **WS12.1.2 COMPLETED** · **`WS12.2–WS12.6` NOT STARTED** |
+| **WS13.0–WS13.2 (Windows Desktop)** | Architecture plan (`12d956e`), `pywebview` shell + DPAPI + NTFS junction hardening (`cb0545c`), Voice Studio zero-shot synthesis (`ebbcbe9`), CI job (`996de18`) | **COMPLETED** *(pending PR #1 Ubuntu fix)* |
+| **WS13.2 Ubuntu CI Investigation** | WSL2 Ubuntu 24.04.5 LTS reproduction of `996de18` isolating `voxora doctor --json` failure (`omnivoice.__spec__ is None`, `1 failed, 179 passed, 2 skipped`) | **COMPLETED** (`Sandy` — fix awaiting authorization) |
+| **WS13.3–WS13.7 (Release Path)** | Voice Profiles CRUD UI, Audio Library / Model Manager completion, `VOXORA_Setup.exe` packaging, clean-machine Windows 10/11 test & Friend Review kit | **NOT STARTED** |
 
-### Team Contribution Scoreboard ("Who Built What So Far")
-| Contributor | Contribution Bar | Completed Work | Milestones / Tasks |
-| :--- | :--- | :--- | :--- |
-| **Santhosh** | `███████████████░░░░░` | **55 tasks** (`54` solo + `1` shared) | Stages `0–1C`, CI/pre-commit, metrics + hard calibration, TA/EN/Tanglish layer, full WS3 security/watermark/OOM, streaming (`2.31s` TTFA), speed controls, Web PWA/Agent/Alexa/Twilio & final reports |
-| **Gokul** | `█░░░░░░░░░░░░░░░░░░░` | **1 task** (`1` shared) | Created & initialized GitHub repository (`T0.1`) |
-| **Team / Human Inputs** | `░░░░░░░░░░░░░░░░░░░░` | **18 tasks remaining!** | Awaiting human voice clips (`OWN-1`), Decisions `D1–D7`, API keys (`OWN-3`), 15 human Tamil listeners (`OWN-4`), GitHub UI rules, 2nd-PC test & `ffmpeg` |
+### Contributor Attribution & Responsibilities
+| Contributor / Role | Completed Responsibilities |
+| :--- | :--- |
+| **Santhosh** | Core Stages `0–1C`, `WS1–WS9` engineering implementation, evaluation scripts & benchmarks, initial docs & `WS13.0` planning |
+| **Gokul / Santhosh** | GitHub repository creation and starter baseline setup (`T0.1`) |
+| **Engineering & Independent Audits** | `WS10` stabilization (`1d91ed6`), `WS11.1–WS11.3` security hardening (`fe9afa9`), `WS12.1–WS12.1.2` emotion contract (`ac8bbb8`), `WS13.1–WS13.2` desktop shell, synthesis integration & CI split (`996de18`) |
+| **Sandy (Project Owner)** | Project governance, approvals (`OWN-1..4` & `T0.2` PR #1 pending), and local WSL2 Ubuntu 24.04.5 LTS CI reproduction isolating `test_cli_keygen_doctor_serve_and_local_watermark_check` (`omnivoice.__spec__ is None`) on `996de18` |
 
 ---
 
@@ -72,18 +70,19 @@ flowchart LR
 - **Non-Streaming Warm Synthesis (`POST /synthesize`):** `~2.3–2.8 s` for a ~`3.7 s` utterance (`~14.5 s` cold start without `VOXORA_PRELOAD_MODEL=1`).
 - **Verified Speed Scaling (`speed_ratio`):** `0.8 -> 7.390 s`, `1.0 -> 5.900 s`, `1.25 -> 5.180 s`.
 
-## What Has Been Built So Far (Done)
-1. **Working Voice Cloning Engine:** Takes a voice recording + new text and generates clear spoken audio (`24 kHz` WAV file).
-2. **Fast Generation Fix:** Fixed a bug that made the AI run ~5x slower; a ~11-second voice clip now generates in ~3–4 seconds on an RTX 4050 6 GB laptop GPU.
-3. **Locked (Encrypted) Voice Storage & Permission Rules:** Uploaded voices are locked with AES-256 encryption using a private secret key, require consent before use, and actually delete audio files if permission is revoked.
-4. **Web Service (API):** Ready-to-call web addresses (`/profiles` to save/delete a voice, `/synthesize` to speak text, `/health` to check status).
-5. **Automated Checks Passing:** All 78 offline safety tests and 4 live graphics-card AI tests pass.
+## What Has Been Built vs What Remains Next
 
-## What We Are Going To Do Next (Simple Overview)
-1. **Test Tamil & Tanglish Properly:** Check Tamil pronunciation automatically, clean up numbers/dates/Tanglish spelling, and run a listening test with 15+ Tamil speakers.
-2. **Make Playback Feel Instant (Streaming):** Start playing the first sentence right away instead of waiting for a long paragraph to finish.
-3. **Add Voice Controls & Safety Limits:** Add speaking speed/emotion controls, require API logins before sharing the server, and prevent two users from crashing the 6 GB GPU at once.
-4. **Build Easy User Screens:** Build a simple website where users can record/upload a voice, test speech, manage consent, and talk to a live voice assistant.
+### Built on `feature/ws13-windows-desktop` (`996de18`)
+1. **Working Voice Cloning Engine (`src/engine/`):** Generates `24 kHz` mono PCM-16 WAV audio (`0.125–0.425` warm RTF on RTX 4050 6 GB after `torch.inference_mode()` speedup), with AES-256-GCM encrypted profile storage, `VOXORA_MASTER_KEY` rotation, consent scopes, and immediate revocation deletion receipts.
+2. **Security, Single-Worker Lock & Webhooks (`WS11`, `fe9afa9`):** Per-user profile ownership & legacy quarantine, spoken third-party consent anti-replay challenges & fail-closed checks across HTTP/SDK/adapter, Alexa X.509 CA/SSRF checks, Twilio reverse-proxy HMAC validation, WebSocket single-use tickets + `Origin` checks, OS-level `SingleWorkerFileLock`, and spread-LSB provenance watermarks.
+3. **API, Web Dashboard, CLI & SDK (`WS4`, `WS8`, `WS10`):** FastAPI server, `/dashboard` PWA + live voice agent barge-in, `/listening-test` UI, `voxora` CLI, `VoxoraClient` / `AsyncVoxoraClient`, and Docker setup.
+4. **Emotion Data Contract (`WS12.1.2`, `ac8bbb8`):** Canonical 8-label emotion taxonomy (`neutral`, `happy`, `sad`, `angry`, `fearful`, `surprised`, `calm`, `disgusted`) separated from delivery styles (`normal`, `whisper`) and contextual tags. *(Schema contract only; classifiers and multi-emotion synthesis are not built yet.)*
+5. **Windows Desktop App (`WS13.0–WS13.2`, `996de18`):** `pywebview` (WebView2) desktop shell with DPAPI key protection, NTFS junction/reparse ancestor checks, `%LOCALAPPDATA%\VOXORA` isolation, single-use JS bootstrap token, `Host` validation, truthful Demo Mode, and Voice Studio zero-shot synthesis, playback, and WAV export.
+
+### Outstanding Work Remaining
+1. **Unblock PR #1 CI (`WS13.2-FIX` -> `WS13.2-VAL`):** Guard `importlib.util.find_spec()` in [src/voxora_cli.py](src/voxora_cli.py) against `__spec__ = None` test stubs (`omnivoice.__spec__ is None`), add regression test in [src/tests/test_cli_and_sdk.py](src/tests/test_cli_and_sdk.py), verify green Ubuntu + Windows CI reruns, and merge PR #1 into `master`.
+2. **Desktop Feature Completion & Installer (`WS13.3–WS13.7`):** Implement **Voice Profiles** CRUD & consent UI (`WS13.3`), finish **Audio Library** & guided **Model Manager** functionality (`WS13.4`), build `VOXORA_Setup.exe` via PyInstaller `--onedir` + Inno Setup 6 (`WS13.5`), run clean-machine Windows 10/11 GUI & uninstall tests (`WS13.6`), and assemble Friend Review docs (`WS13.7`).
+3. **Multilingual Quality, Emotion Models & Human Release Gate (`WS12.2–WS12.6`, `T7.2`):** Collect private owner EN/TA/Tanglish recordings (`OWN-1`), build text/audio emotion detection and expressive synthesis controllers (`WS12.2–WS12.6`), run blind 15+ listener Tamil human evaluation (`T7.2`), and complete `v0.1.0` (`T9.5`).
 
 ---
 
@@ -129,7 +128,7 @@ python scripts/pre_commit_check.py --all
 python -m compileall -q src evaluation scripts
 python -m pytest -m "not gpu" src/tests -v
 ```
-Reported WS13.2 verification results on the development workstation: **`179 passed, 5 deselected`** non-GPU tests, **`154 files checked`** hygiene, Python compilation passed, JavaScript syntax (`node --check src/desktop/ui/app.js`) passed, and **`5 passed`** in the previously reported GPU run (`python -m pytest -m gpu src/tests -v`). These reflect dev-host runs only and do not guarantee clean-PC compatibility across every Windows 10/11 system.
+Current verification results on `996de184e27d4a85a1a1adb71bc3de96148462ef`: **`181 passed, 1 skipped, 5 deselected`** in sandboxed Windows `.venv` non-GPU run (`2/2` Windows-native DPAPI + live NTFS junction tests passed unsandboxed), **`154 files checked`** hygiene, Python compilation passed, JavaScript syntax (`node --check src/desktop/ui/app.js`) passed, and **`5 passed`** in the previously reported live GPU run (`python -m pytest -m gpu src/tests -v`). On Ubuntu 24.04.5 LTS WSL2 (`Python 3.11.18` + `requirements-ci.txt`), reproducing `offline-checks` yields **`1 failed, 179 passed, 2 skipped, 5 deselected, 4 subtests passed`** due to the known `voxora doctor --json` `omnivoice.__spec__ is None` test-stub failure (tracked as `WS13.2-FIX`). These checks do not guarantee clean-machine Windows 10/11 GUI compatibility (`WS13.6`).
 
 ### Step 3: Set Up OmniVoice Model Weights (External Only — CC-BY-NC)
 Model weights are **external**, are **not bundled** with VOXORA, and are subject to **CC-BY-NC** licensing restrictions (verify applicable license terms before any commercial use or redistribution):
@@ -155,7 +154,7 @@ voxora-desktop
 ```
 
 **Implemented in WS13.2 Desktop Studio:** Reference WAV zero-shot synthesis (requiring explicit ownership & consent confirmation), English (`en`), Tamil (`ta`), and Tanglish (`ta-en`) synthesis, `normal` and `whisper` delivery styles, speaking speed slider (`0.5x–2.0x`), WAV saving to `%LOCALAPPDATA%\VOXORA\outputs`, in-app Voice Studio & Audio Library playback/export, and live GPU/missing-model status reporting.  
-**Still pending (`WS13.3–WS13.6`):** Full Voice Profiles CRUD UI, guided Model Manager weight setup/checksum verification, automated emotion recognition (`WS12.2–WS12.6`), interactive Edge WebView2 GUI testing across clean Windows 10/11 PCs, and Inno Setup `VOXORA_Setup.exe` installer packaging.
+**Still pending (`WS13.2-FIX`, `WS13.3–WS13.7`, `WS12.2–WS12.6`):** CLI `doctor` `omnivoice.__spec__` fix + PR #1 CI green gate & merge, Voice Profiles CRUD UI (`WS13.3`), Audio Library & guided Model Manager completion (`WS13.4`), Inno Setup `VOXORA_Setup.exe` packaging (`WS13.5`), interactive WebView2 clean-PC validation (`WS13.6`), automated emotion recognition & multi-emotion synthesis (`WS12.2–WS12.6`), and human listening evaluation (`T7.2`).
 
 **Diagnosing desktop launch failures:** Check `%LOCALAPPDATA%\VOXORA\logs\desktop.log` and `backend.log`, verify `WebView2` / `pywebview` (`pip install .[desktop]`), or run a non-GUI loopback check:
 ```powershell

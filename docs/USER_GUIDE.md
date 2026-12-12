@@ -1,6 +1,6 @@
-# VOXORA User Guide (`T9.5`)
+# VOXORA User Guide (`T9.5` Draft — Reconciled through `WS13.2`)
 
-Welcome to **VOXORA**, a privacy-first local voice cloning assistant for **Tamil (`ta`), English (`en`), Tanglish (`ta-en`)**, and experimental multilingual speech.
+Welcome to **VOXORA**, a privacy-first local voice cloning assistant for **Tamil (`ta`), English (`en`), Tanglish (`ta-en`)**, and experimental multilingual speech. Current development branch: `feature/ws13-windows-desktop` (`996de184e27d4a85a1a1adb71bc3de96148462ef`, PR #1 open pending Ubuntu CLI `doctor` CI fix; **not yet production-ready**).
 
 ---
 
@@ -23,11 +23,13 @@ voxora-desktop
 - **Multilingual & Delivery Controls:** Supports **English (`en`)**, **Tamil (`ta`)**, and **Tanglish (`ta-en`)** (with optional text normalization/transliteration and `-18 dBFS` loudness normalization), speaking speed (`0.5x–2.0x`), and **`normal`** or native **`whisper`** delivery styles.
 - **AppData Output Storage, Playback & Export:** Generated `24 kHz` mono WAV files are saved in `%LOCALAPPDATA%\VOXORA\outputs` (never inside installation folders), played via authenticated in-app controls in **Voice Studio** and **Audio Library**, and exported with **Download / Export WAV**.
 
-#### Pending Desktop Milestones (`WS13.3–WS13.6` — Not Complete Yet)
+#### Pending Desktop & Engine Milestones (`WS13.2-FIX`, `WS13.3–WS13.7`, `WS12.2–WS12.6` — Not Complete Yet)
+- Fix `voxora doctor --json` `omnivoice.__spec__ is None` test-stub failure on Ubuntu CI (`WS13.2-FIX`), re-run green Ubuntu + Windows CI, and merge PR #1
 - Full **Voice Profiles** enrollment/CRUD & spoken-consent UI (`WS13.3`)
-- Guided **Model Manager** setup/SHA-256 weight import (`WS13.3`)
-- Automated text/audio emotion detection (`WS12.2–WS12.6`; **Emotion Studio** currently exposes the WS12.1.2 canonical 8-label contract only)
-- Interactive WebView2 GUI testing across clean Windows 10/11 PCs and `VOXORA_Setup.exe` Inno Setup packaging (`WS13.5–WS13.6`)
+- Remaining **Audio Library** management & guided **Model Manager** SHA-256 weight setup/import (`WS13.4`)
+- Windows `VOXORA_Setup.exe` Inno Setup packaging (`WS13.5`), interactive Edge WebView2 clean Windows 10/11 validation (`WS13.6`), and Friend Review docs (`WS13.7`)
+- Automated Tamil/English/Tanglish text & audio emotion recognition and expressive speech controls (`WS12.2–WS12.6`; **Emotion Studio** currently inspects the WS12.1.2 canonical 8-label contract only — full emotion detection and multi-emotion synthesis are not yet implemented)
+- Blind 15+ listener Tamil human quality evaluation (`T7.2`) prior to `v0.1.0` (`T9.5`)
 
 > **Troubleshooting Desktop Launch:** Inspect `%LOCALAPPDATA%\VOXORA\logs\desktop.log` and `backend.log`, verify Microsoft Edge WebView2 Runtime + `pip install .[desktop]`, or run `python src/desktop/launcher.py --headless-smoke`.
 

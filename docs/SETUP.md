@@ -2,7 +2,7 @@
 
 This step-by-step guide walks you through setting up, testing, and launching VOXORA (including the WS13.2 Windows Desktop Studio) on a clean development machine.
 
-> **Current Handover Baseline:** Branch `feature/ws13-windows-desktop` · Commit `ebbcbe9c51de1f152b551461c827c2bf01d3e0be`
+> **Current Reconciled Baseline (`2026-12-12`):** Branch `feature/ws13-windows-desktop` · Commit `996de184e27d4a85a1a1adb71bc3de96148462ef` (`master`: `ac8bbb8c35b6561145982a9d953346764518475d`, PR #1 open / blocked on Ubuntu CI doctor fix)
 
 ---
 
@@ -97,15 +97,20 @@ Activate `.venv` (`.\.venv\Scripts\Activate.ps1`) before running checks:
   python -m pytest -m gpu src/tests -v
   ```
 
-### Reported WS13.2 Verification Snapshot
-On the development workstation (`feature/ws13-windows-desktop` @ `ebbcbe9c51de1f152b551461c827c2bf01d3e0be`):
-- Non-GPU tests: **`179 passed, 5 deselected`**
-- GPU tests (previously reported run): **`5 passed`**
-- Hygiene check: **`154 files checked`** (passed)
-- Python `compileall`: **passed**
-- JavaScript syntax (`node --check src/desktop/ui/app.js`): **passed**
+### Reconciled Verification & CI Status (`996de184e27d4a85a1a1adb71bc3de96148462ef`)
+- **Windows Dev `.venv` (`python -m pytest -m "not gpu" src/tests -v`):** **`181 passed, 1 skipped, 5 deselected, 4 subtests passed`** inside sandbox (`test_windows_native_ntfs_junction_rejection` skipped on sandboxed `mklink /J` `Access is denied`; `2/2` `TestWS13WindowsNativeIntegration` DPAPI + live NTFS junction tests passed when run unsandboxed).
+- **Previously Reported GPU Run (`python -m pytest -m gpu src/tests -v` on `ebbcbe9`):** **`5 passed`** (requires RTX GPU + local weights + `reference.wav`).
+- **Hygiene, Compile & JS Syntax:** `scripts/pre_commit_check.py --all` (`154 files checked`), `python -m compileall -q src evaluation scripts`, and `node --check src/desktop/ui/app.js` all passed.
+- **GitHub Actions PR #1 (`run 48956163403` on `996de18`):**
+  - `VOXORA CI / windows-desktop-checks` (`windows-latest`): **PASSED** (installs `requirements-ci.txt`, `requirements-dev.txt`, `pywebview>=5.0`, `psutil`; runs `pre_commit_check.py --all`, `compileall`, `node --check`, and WS13 desktop shell/synthesis non-GPU tests).
+  - `VOXORA CI / offline-checks` (`ubuntu-latest`): **FAILED** at `Run non-GPU pytest suite` (with `Run unittest discover` skipped).
+- **Ubuntu 24.04.5 LTS WSL2 Exact Reproduction (`Sandy`, `Python 3.11.18` + `requirements-ci.txt` on `996de18`):**
+  - Result: **`1 failed, 179 passed, 2 skipped, 5 deselected, 4 subtests passed`**
+  - Failing test: `src/tests/test_cli_and_sdk.py::TestVoxoraSDKAndCLI::test_cli_keygen_doctor_serve_and_local_watermark_check`
+  - Root cause: `conftest.py` / `src/tests/__init__.py` stub `omnivoice` via `types.ModuleType("omnivoice")` (`__spec__ = None`) when `omnivoice` is absent from `requirements-ci.txt`, causing `importlib.util.find_spec("omnivoice")` in `src/voxora_cli.py` (`collect_doctor_report()`) to raise `ValueError: omnivoice.__spec__ is None`.
+- **Test-Only Mocks vs Production Security:** Non-Windows unit tests in `src/tests/test_ws13_desktop_shell.py` patch `desktop.security.protect_bytes` / `unprotect_bytes` solely inside `TestWS13DesktopShell.setUp()` when `sys.platform != "win32"`; production `src/desktop/security.py` remains strictly Windows DPAPI-only and fails closed on non-Windows hosts or corrupted `master_key.dpapi` files.
 
-> These numbers are the reported development-machine verification results and do **not** guarantee clean-machine behavior across every Windows PC. Interactive Edge WebView2 GUI testing and Windows installer packaging (`VOXORA_Setup.exe`) remain pending (`WS13.3–WS13.6`).
+> These results verify dev Windows `.venv`, GitHub `windows-desktop-checks`, and the local Ubuntu 24.04.5 LTS WSL2 reproduction; they do **not** guarantee clean-PC behavior across every Windows machine. PR #1 merge into `master`, `WS13.2-FIX`, `WS13.3–WS13.7` (Profiles CRUD, Audio Library/Model Manager completion, `VOXORA_Setup.exe`, clean Windows PC testing), and `WS12.2–WS12.6` remain outstanding.
 
 ---
 

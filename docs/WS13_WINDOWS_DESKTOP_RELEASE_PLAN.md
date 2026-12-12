@@ -1,9 +1,10 @@
 # VOXORA WS13 — Windows Desktop Application Architecture Audit & Release Plan
 
 **Workstream:** `WS13 — VOXORA — AI Voice Studio (Friend Review Edition)`  
-**Phase Completed:** `WS13.0 — Architecture Audit & Release Planning` (Design & planning only; implementation has not started)  
+**Initial Planning Phase:** `WS13.0 — Architecture Audit & Release Planning` (`12d956e`, `2026-12-11`)  
+**Current Implementation Status (`2026-12-12`):** `WS13.0–WS13.2` + Cross-Platform CI Remediation completed on `feature/ws13-windows-desktop` (`996de184e27d4a85a1a1adb71bc3de96148462ef`); `WS13.2-FIX` (`voxora doctor --json` `omnivoice.__spec__` guard), `WS13.3–WS13.7`, and PR #1 merge remain **pending**  
 **Repository:** `D:\Claude\VOXORA`  
-**Feature Branch:** `feature/ws13-windows-desktop`  
+**Feature Branch:** `feature/ws13-windows-desktop` (`996de184e27d4a85a1a1adb71bc3de96148462ef`)  
 **Verified `master` Baseline:** `ac8bbb8c35b6561145982a9d953346764518475d`  
 **Target Operating System:** Windows 10 / Windows 11 (x64), non-technical end users (no Python, Git, VS Code, or terminal required)  
 
@@ -188,10 +189,10 @@ To guarantee security, reliability, and zero code duplication:
 ## 11. Testing & Clean-Machine Verification Plan
 
 ### Automated Development Verification
-- `python scripts/pre_commit_check.py --all` (ensure zero `.wav`/`.key`/`.env`/`models`/`storage` violations)
-- `python -m compileall -q src evaluation scripts`
-- `python -m pytest -m "not gpu" src/tests -v` (zero regressions to existing 162+ non-GPU tests)
-- `python -m pytest -m gpu src/tests -v` (on RTX 4050 baseline when packaging changes interact with backend paths)
+- `python scripts/pre_commit_check.py --all` (ensure zero `.wav`/`.key`/`.env`/`models`/`storage` violations; `154` files checked)
+- `python -m compileall -q src evaluation scripts` and `node --check src/desktop/ui/app.js`
+- `python -m pytest -m "not gpu" src/tests -v` (`181 passed, 1 skipped, 5 deselected` in sandboxed `.venv`, plus `2/2` Windows-native tests unsandboxed; Ubuntu WSL2 `996de18` currently `1 failed, 179 passed, 2 skipped, 5 deselected` pending `WS13.2-FIX`)
+- `python -m pytest -m gpu src/tests -v` (on RTX 4050 baseline when packaging changes interact with backend paths; `5 passed` reported at `ebbcbe9`)
 - Desktop lifecycle tests: launch desktop backend on ephemeral port, authenticate with per-launch session token, verify `/health` and `/ready`, navigate all views, close window, confirm zero orphaned `python`/`uvicorn` child processes and clean release of `.voxora_worker.lock`.
 
 ### Clean Windows 10/11 Friend-PC Acceptance Gate
