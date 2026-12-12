@@ -142,7 +142,7 @@
               <h3>Recent Synthesis History</h3>
               <div class="empty-state" id="dash-history">
                 <strong>No synthesis runs recorded</strong>
-                <p>Synthesis controls and generation history connect in WS13.2–WS13.3.</p>
+                <p>Use Voice Studio to generate Tamil, English, or Tanglish speech saved to your local outputs directory.</p>
               </div>
             </article>
           </div>
@@ -151,53 +151,127 @@
         <!-- 2. Voice Studio -->
         <section class="view" id="view-voice-studio" data-view="voice-studio">
           <div class="notice-card">
-            <span class="pill-tag">WS13.1 Shell Preview — Not Connected Yet</span>
-            <p>Voice Studio controls below preview the upcoming desktop synthesis workflow. Interactive synthesis, streaming playback, and export wire cleanly to VOXORA FastAPI in WS13.2–WS13.3.</p>
+            <div class="studio-status-strip">
+              <span class="pill-tag" id="studio-readiness-pill">WS13.2 Voice Studio — Checking Hardware</span>
+              <span class="badge badge-neutral" id="studio-model-state">Model: Checking...</span>
+              <span class="badge badge-neutral" id="studio-gpu-state">GPU: Checking...</span>
+            </div>
+            <p id="studio-readiness-note">
+              Supports Tamil (ta), English (en), and Tanglish (ta-en) synthesis on NVIDIA CUDA GPUs with locally installed CC-BY-NC OmniVoice weights. CPU fallback is not supported.
+            </p>
           </div>
+
           <div class="two-col">
             <article class="card">
-              <h3>Speech Composition (Preview)</h3>
-              <label class="field-label" for="studio-text">Input Text</label>
-              <textarea id="studio-text" rows="5" disabled placeholder="Voice Studio connects to /synthesize/long and /synthesize/stream in WS13.2–WS13.3."></textarea>
+              <h3>Speech Composition &amp; Voice Cloning</h3>
+
+              <fieldset class="mode-group">
+                <legend class="field-label">Voice Source</legend>
+                <div class="radio-row">
+                  <label class="radio-pill">
+                    <input type="radio" name="studio-mode" id="mode-reference" value="reference" checked />
+                    <span>Reference WAV (Zero-Shot Own Voice)</span>
+                  </label>
+                  <label class="radio-pill">
+                    <input type="radio" name="studio-mode" id="mode-profile" value="profile" />
+                    <span>Enrolled Backend Profile</span>
+                  </label>
+                </div>
+              </fieldset>
+
+              <div id="panel-ref-source" class="subpanel">
+                <label class="field-label" for="studio-ref-file">Reference WAV Audio (5–60s, PCM/float WAV, &gt;= 16 kHz, max 25 MB)</label>
+                <input id="studio-ref-file" type="file" accept=".wav,audio/wav" />
+                <p class="muted-note" id="studio-ref-file-info">No WAV file selected.</p>
+
+                <label class="field-label" for="studio-ref-text">Reference Transcript (Optional — improves voice cloning alignment)</label>
+                <input id="studio-ref-text" type="text" maxlength="2000" placeholder="Optional transcript matching the uploaded reference WAV..." />
+
+                <label class="check-row" for="studio-consent-confirm">
+                  <input id="studio-consent-confirm" type="checkbox" />
+                  <span>I confirm this is my own voice recording (<code>self</code>) and grant consent for local speech synthesis (<code>tts_synthesis</code>). Third-party voices require enrolled spoken verification.</span>
+                </label>
+              </div>
+
+              <div id="panel-profile-source" class="subpanel hidden">
+                <div class="inline-actions">
+                  <label class="field-label" for="studio-profile">Enrolled Voice Profile</label>
+                  <button type="button" class="btn-secondary btn-sm" id="btn-refresh-profiles">Refresh Profiles</button>
+                </div>
+                <select id="studio-profile">
+                  <option value="">Loading enrolled profiles...</option>
+                </select>
+                <p class="muted-note" id="studio-profile-note">Active owner profiles and spoken-verified third-party profiles appear here.</p>
+              </div>
+
+              <div class="inline-actions">
+                <label class="field-label" for="studio-text">Input Text (Tamil, English, or Tanglish)</label>
+                <span class="muted-note" id="studio-char-count">0 / 2000</span>
+              </div>
+              <textarea id="studio-text" rows="5" maxlength="2000" placeholder="Enter Tamil, English, or Tanglish text to synthesize..."></textarea>
 
               <div class="form-row">
                 <div>
                   <label class="field-label" for="studio-lang">Language</label>
-                  <select id="studio-lang" disabled>
+                  <select id="studio-lang">
                     <option value="ta">Tamil (ta)</option>
-                    <option value="en">English (en)</option>
-                    <option value="ta-en">Tanglish (ta-en)</option>
+                    <option value="en" selected>English (en)</option>
+                    <option value="ta-en">Tanglish — Tamil/English Mix (ta-en)</option>
                   </select>
                 </div>
                 <div>
-                  <label class="field-label" for="studio-profile">Voice Profile</label>
-                  <select id="studio-profile" disabled>
-                    <option>Not connected yet (WS13.3)</option>
+                  <label class="field-label" for="studio-delivery">Vocal Delivery Style</label>
+                  <select id="studio-delivery">
+                    <option value="normal" selected>Normal Delivery</option>
+                    <option value="whisper">Whisper Delivery (Native OmniVoice)</option>
                   </select>
                 </div>
               </div>
 
               <div class="form-row">
                 <div>
-                  <label class="field-label" for="studio-speed">Speaking Speed (0.5x – 2.0x)</label>
-                  <input id="studio-speed" type="range" min="0.5" max="2.0" step="0.05" value="1.0" disabled />
+                  <div class="inline-actions">
+                    <label class="field-label" for="studio-speed">Speaking Speed (0.5x – 2.0x)</label>
+                    <span class="muted-note" id="studio-speed-val">1.00x</span>
+                  </div>
+                  <input id="studio-speed" type="range" min="0.5" max="2.0" step="0.05" value="1.0" />
                 </div>
-                <div>
-                  <label class="field-label" for="studio-delivery">Available Delivery Control</label>
-                  <select id="studio-delivery" disabled>
-                    <option>normal / whisper (coming in WS13.3)</option>
-                  </select>
+                <div class="checkbox-stack">
+                  <label class="check-row" for="studio-normalize-text">
+                    <input id="studio-normalize-text" type="checkbox" checked />
+                    <span>Normalize text &amp; transliterate Tanglish</span>
+                  </label>
+                  <label class="check-row" for="studio-normalize-loudness">
+                    <input id="studio-normalize-loudness" type="checkbox" />
+                    <span>Normalize output loudness (-18 dBFS)</span>
+                  </label>
                 </div>
               </div>
 
-              <button type="button" class="btn-primary" disabled>Synthesize Speech (Coming in WS13.3)</button>
+              <div class="studio-actions">
+                <button type="button" class="btn-primary" id="btn-synthesize">Synthesize Speech</button>
+              </div>
+              <div id="studio-status" class="studio-status hidden" role="status" aria-live="polite"></div>
             </article>
 
-            <article class="card">
-              <h3>Output Player</h3>
-              <div class="empty-state">
-                <strong>Audio player ready for WS13.3 wiring</strong>
-                <p>No simulated synthesis audio is produced in WS13.1. Once connected and licensed weights are configured, 24 kHz WAV playback and Save As export appear here.</p>
+            <article class="card" id="studio-output-card">
+              <h3>Generated Audio Output &amp; Export</h3>
+              <div id="studio-output-empty" class="empty-state">
+                <strong>No synthesized output yet</strong>
+                <p>Generated 24 kHz mono PCM WAV files are saved in your per-user AppData outputs directory for in-app playback and export.</p>
+              </div>
+              <audio id="studio-audio" class="audio-player hidden" controls preload="metadata"></audio>
+              <div id="studio-output-meta" class="hidden">
+                <dl class="kv-list">
+                  <dt>Saved File</dt><dd id="out-filename">-</dd>
+                  <dt>Outputs Folder</dt><dd id="out-dir">-</dd>
+                  <dt>Duration / Rate</dt><dd id="out-format">-</dd>
+                  <dt>Generation Time</dt><dd id="out-elapsed">-</dd>
+                  <dt>Watermark</dt><dd id="out-watermark">-</dd>
+                </dl>
+                <div class="studio-actions">
+                  <a id="studio-download" class="btn-secondary action-link hidden" download>Download / Export WAV</a>
+                </div>
               </div>
             </article>
           </div>
@@ -264,8 +338,12 @@
         <section class="view" id="view-audio-library" data-view="audio-library">
           <div class="notice-card">
             <span class="pill-tag">Local Output Directory</span>
-            <p>Displays genuine WAV files stored in your per-user outputs directory. Full in-app playback, export, and deletion controls arrive in WS13.3.</p>
+            <p>Plays and exports genuine WAV files stored in your per-user outputs directory under authenticated local session control.</p>
           </div>
+          <article class="card">
+            <h3>Library Player (<span id="library-now-playing">Select a file below</span>)</h3>
+            <audio id="library-audio" class="audio-player hidden" controls preload="metadata"></audio>
+          </article>
           <article class="card">
             <h3>Generated Audio Files (<span id="library-count">0</span>)</h3>
             <div id="library-body" class="empty-state">
@@ -365,7 +443,7 @@
             <ul class="clean-list">
               <li><strong>Privacy Guarantee:</strong> Voice profiles are encrypted at rest with AES-256-GCM; no credentials or personal recordings ship with the application.</li>
               <li><strong>Upstream Licenses:</strong> OmniVoice code (Apache-2.0), OmniVoice pretrained weights (CC-BY-NC non-commercial), Whisper (MIT), Core Python stack (MIT/BSD/Apache-2.0).</li>
-              <li><strong>Current Milestone:</strong> WS13.1 Desktop Shell Foundation. Voice Studio controls, Model Manager downloads, and Inno Setup packaging follow in WS13.2–WS13.7.</li>
+              <li><strong>Current Milestone:</strong> WS13.2 OmniVoice Desktop Synthesis Integration. Guided Model Manager downloads, full Voice Profile CRUD, and Inno Setup packaging follow in WS13.3–WS13.7.</li>
             </ul>
           </article>
         </section>

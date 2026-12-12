@@ -13,6 +13,7 @@ import uuid
 import wave
 
 import anyio
+import numpy as np
 from fastapi import (
     FastAPI,
     File,
@@ -81,14 +82,26 @@ from engine.exceptions.errors import (
     ProfileEncryptionError,
     VoiceEngineError,
 )
-from engine.language import RuleBasedTextRewriter, build_text_rewriter, list_languages, preprocess_for_synthesis
+from engine.language import RuleBasedTextRewriter, build_text_rewriter, get_language_info, list_languages, preprocess_for_synthesis
 from engine.profile.consent_verify import ConsentChallengeStore, verify_spoken_consent
 from engine.profile.manager import VoiceProfileManager
 from engine.profile.storage import SecureStorage
-from engine.provider.omnivoice import OmniVoiceAdapter
+from engine.provider.omnivoice import (
+    OmniVoiceAdapter,
+    has_local_omnivoice_weights,
+    resolve_omnivoice_model_path,
+)
+
+
+def _resolve_storage_dir() -> str:
+    return os.getenv("VOXORA_STORAGE_DIR", "").strip() or "storage/profiles"
+
 
 voice_adapter = OmniVoiceAdapter()
-voice_profile_manager = VoiceProfileManager(on_revoke=voice_adapter.invalidate_prompt)
+voice_profile_manager = VoiceProfileManager(
+    storage_dir=_resolve_storage_dir(),
+    on_revoke=voice_adapter.invalidate_prompt,
+)
 consent_challenge_store = ConsentChallengeStore()
 
 _AGENT_SESSIONS_LOCK = threading.Lock()
@@ -544,6 +557,154 @@ async def synthesize_long(request: Request, body: SynthesizeRequestModel):
     except HTTPException as exc:
         metrics_registry.record(ok=False, status_code=exc.status_code)
         raise
+
+    elapsed = time.perf_counter() - t0
+    metrics_registry.record(ok=True, status_code=200, latency_s=elapsed, ttfa_s=elapsed)
+    headers = {"X-Voxora-Provenance": json.dumps(provenance)} if provenance else {}
+    return Response(content=out_bytes, media_type=media_type, headers=headers)
+
+
+@app.post("/synthesize/zero-shot")
+async def synthesize_zero_shot(
+    request: Request,
+    file: UploadFile = File(...),
+    text: str = Form(...),
+    language: str = Form("en"),
+    normalize_text: bool = Form(True),
+    speed_ratio: Optional[float] = Form(None),
+    expressive_emotion: Optional[str] = Form(None),
+    normalize_loudness: bool = Form(False),
+    watermark: bool = Form(True),
+    reference_text: Optional[str] = Form(None),
+    subject_type: str = Form("self"),
+    consent_confirmed: bool = Form(False),
+    statement_version: str = Form("ws13.2-self-zero-shot-v1"),
+    scope: str = Form("tts_synthesis"),
+):
+    """Authenticated zero-shot synthesis from uploaded self-consented reference WAV."""
+    owner_id = authenticate_request(request)
+    t0 = time.perf_counter()
+
+    if not consent_confirmed:
+        metrics_registry.record(ok=False, status_code=403)
+        raise HTTPException(
+            status_code=403,
+            detail="Explicit voice-owner consent confirmation is required prior to zero-shot synthesis.",
+        )
+
+    clean_subject = (subject_type or "").strip().lower()
+    if clean_subject != "self":
+        metrics_registry.record(ok=False, status_code=403)
+        raise HTTPException(
+            status_code=403,
+            detail=(
+                "Stateless zero-shot synthesis only permits self-owned voice recordings; "
+                "third-party voices require persistent enrollment and spoken consent verification."
+            ),
+        )
+
+    if not statement_version or not statement_version.strip() or len(statement_version.strip()) > 128:
+        metrics_registry.record(ok=False, status_code=400)
+        raise HTTPException(status_code=400, detail="statement_version must be 1..128 characters.")
+
+    try:
+        scope_list = _parse_scope(scope)
+        check_consent_scope({"scope": scope_list}, use_context="tts_synthesis")
+    except HTTPException as exc:
+        metrics_registry.record(ok=False, status_code=exc.status_code)
+        raise
+    except (InvalidInputError, json.JSONDecodeError) as exc:
+        metrics_registry.record(ok=False, status_code=400)
+        raise HTTPException(status_code=400, detail=str(exc))
+
+    clean_text = text or ""
+    if not clean_text.strip() or len(clean_text) > 2000:
+        metrics_registry.record(ok=False, status_code=400)
+        raise HTTPException(status_code=400, detail="Input text must be 1..2000 characters.")
+
+    clean_ref_text: Optional[str] = None
+    if reference_text is not None and reference_text.strip():
+        clean_ref_text = reference_text.strip()
+        if len(clean_ref_text) > 2000:
+            metrics_registry.record(ok=False, status_code=400)
+            raise HTTPException(status_code=400, detail="reference_text must be <= 2000 characters.")
+
+    lang_info = get_language_info(language)
+    if lang_info.get("tier") == "unsupported":
+        metrics_registry.record(ok=False, status_code=400)
+        raise HTTPException(status_code=400, detail=f"Unsupported language '{language}'.")
+
+    raw_params: Dict[str, Any] = {
+        "language": lang_info["code"],
+        "normalize_text": bool(normalize_text),
+        "normalize_loudness": bool(normalize_loudness),
+        "watermark": bool(watermark),
+        "format": "wav",
+    }
+    if speed_ratio is not None:
+        raw_params["speed_ratio"] = speed_ratio
+    clean_emo = (expressive_emotion or "").strip().lower()
+    if clean_emo and clean_emo != "normal":
+        raw_params["expressive_emotion"] = clean_emo
+
+    try:
+        params = normalize_expressive_params(raw_params)
+    except VoiceEngineError as exc:
+        err = map_error_to_response(exc, request_id=getattr(request.state, "request_id", None))
+        metrics_registry.record(ok=False, status_code=int(err["http_status"]))
+        raise HTTPException(status_code=err["http_status"], detail=err["message"])
+
+    audio_bytes = await read_upload_with_limit(file)
+    try:
+        _canonical_wav, mono, sample_rate, _duration_s, _qc = await anyio.to_thread.run_sync(
+            lambda: VoiceProfileManager._load_and_validate_audio(audio_bytes)
+        )
+    except InvalidInputError as exc:
+        metrics_registry.record(ok=False, status_code=400)
+        raise HTTPException(status_code=400, detail=str(exc))
+
+    ref_tensor = torch.from_numpy(np.ascontiguousarray(mono)).unsqueeze(0)
+    synth_profile: Dict[str, Any] = {
+        "owner_id": owner_id,
+        "status": "active",
+        "consent_status": "active",
+        "subject_type": "self",
+        "third_party": False,
+        "language": lang_info["code"],
+        "reference_audio": (ref_tensor, int(sample_rate)),
+        "reference_text": clean_ref_text,
+    }
+
+    cancel_event = threading.Event()
+
+    def _run_zero_shot_sync() -> Tuple[bytes, str, Optional[Dict[str, Any]]]:
+        wav_bytes = voice_adapter.synthesize_long(
+            clean_text,
+            synth_profile,
+            params=params,
+            profile_manager=None,
+        )
+        return _postprocess_wav(wav_bytes, params, "zero_shot_self")
+
+    try:
+        out_bytes, media_type, provenance = await gpu_coordinator.run(
+            _run_zero_shot_sync,
+            cancel_event=cancel_event,
+        )
+    except asyncio.CancelledError:
+        cancel_event.set()
+        raise
+    except VoiceEngineError as exc:
+        err = map_error_to_response(exc, request_id=getattr(request.state, "request_id", None))
+        metrics_registry.record(ok=False, status_code=int(err["http_status"]))
+        raise HTTPException(status_code=err["http_status"], detail=err["message"])
+    except HTTPException as exc:
+        metrics_registry.record(ok=False, status_code=exc.status_code)
+        raise
+    except Exception as exc:
+        metrics_registry.record(ok=False, status_code=500)
+        msg = "CUDA out of memory" if "CUDA out of memory" in str(exc) else f"Synthesis failed: {exc}"
+        raise HTTPException(status_code=500, detail=msg)
 
     elapsed = time.perf_counter() - t0
     metrics_registry.record(ok=True, status_code=200, latency_s=elapsed, ttfa_s=elapsed)
@@ -1450,6 +1611,8 @@ async def ready():
         master_key_configured=master_key_ok,
         auth_configured=bool(parse_api_keys_env()),
         is_production=is_production_env(),
+        model_weights_present=has_local_omnivoice_weights(),
+        model_dir=resolve_omnivoice_model_path(),
     )
     return JSONResponse(status_code=status_code, content=payload)
 

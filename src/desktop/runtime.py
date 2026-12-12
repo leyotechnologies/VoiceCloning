@@ -2,30 +2,37 @@
 
 from __future__ import annotations
 
+import base64
+import binascii
 import ctypes
 from ctypes import wintypes
+from datetime import datetime, timezone
 from functools import partial
 import hmac
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+import math
 import os
 from pathlib import Path
 import platform
+import re
+import secrets
 import socket
 import subprocess
 import sys
 import threading
 import time
 from typing import Any, Callable, Dict, IO, List, Optional, Tuple
-from urllib.parse import unquote, urlsplit
+from urllib.parse import parse_qs, unquote, urlsplit
 
 import httpx
 import torch
 
 from desktop import APP_MILESTONE, APP_NAME, APP_SUBTITLE, APP_VERSION
-from desktop.paths import DesktopPaths, resolve_desktop_paths
+from desktop.paths import DesktopPaths, _assert_not_symlink_chain, _is_reparse_or_symlink, resolve_desktop_paths
 from desktop.security import generate_session_token, load_or_create_master_key, redact_sensitive_text
+from engine.audio.validation import WAV_FORMAT_IEEE_FLOAT, WAV_FORMAT_PCM, validate_wav_bytes
 from engine.emotion.taxonomy import (
     WS12_CONTEXTUAL_TAGS,
     WS12_DELIVERY_STYLES,
@@ -33,6 +40,10 @@ from engine.emotion.taxonomy import (
     WS12_UNDETERMINED_LABELS,
     is_ws12_emotion_enabled,
 )
+from engine.exceptions.errors import InvalidInputError
+from engine.language.registry import get_language_info
+from engine.profile.manager import VoiceProfileManager
+from engine.provider.omnivoice import has_local_omnivoice_weights
 
 _UI_DIR = Path(__file__).resolve().parent / "ui"
 _ASSETS_DIR = Path(__file__).resolve().parent / "assets"
@@ -51,8 +62,14 @@ DESKTOP_BACKEND_ENV_DEFAULTS: Dict[str, str] = {
     "VOXORA_MIN_FREE_VRAM_LOADED_GB": "0.75",
     "VOXORA_GPU_LOCK_TIMEOUT_S": "30.0",
     "VOXORA_MAX_UPLOAD_MB": "25",
+    "VOXORA_REQUIRE_LOCAL_WEIGHTS": "1",
     "VOXORA_WS12_EMOTION_ENABLED": "0",
 }
+
+_SAFE_WAV_NAME_RE = re.compile(r"^[A-Za-z0-9._-]+\.wav$")
+_SAFE_PROFILE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{4,128}$")
+_MAX_DESKTOP_UPLOAD_BYTES = int(DESKTOP_BACKEND_ENV_DEFAULTS["VOXORA_MAX_UPLOAD_MB"]) * 1024 * 1024
+_MAX_SYNTH_JSON_BYTES = (_MAX_DESKTOP_UPLOAD_BYTES * 4 // 3) + (512 * 1024)
 
 _MIME_TYPES: Dict[str, str] = {
     ".html": "text/html; charset=utf-8",
@@ -61,6 +78,7 @@ _MIME_TYPES: Dict[str, str] = {
     ".svg": "image/svg+xml",
     ".png": "image/png",
     ".ico": "image/x-icon",
+    ".wav": "audio/wav",
     ".json": "application/json; charset=utf-8",
 }
 
@@ -74,6 +92,7 @@ _SECURITY_HEADERS: Dict[str, str] = {
         "script-src 'self'; "
         "style-src 'self'; "
         "img-src 'self' data:; "
+        "media-src 'self' blob:; "
         "connect-src 'self'; "
         "frame-ancestors 'none'"
     ),
@@ -226,10 +245,7 @@ def _probe_hardware_capabilities(paths: DesktopPaths) -> Dict[str, Any]:
         cuda_available = False
 
     omni_dir = paths.models_dir / "OmniVoice"
-    omni_weights_present = (omni_dir / "config.json").is_file() and (
-        (omni_dir / "model.safetensors").is_file()
-        or any(omni_dir.glob("*.safetensors"))
-    )
+    omni_weights_present = has_local_omnivoice_weights(omni_dir)
 
     try:
         import importlib.util
@@ -470,22 +486,61 @@ class DesktopBackendSupervisor:
         thread.start()
         return thread
 
-    def query_json(self, path: str, *, authenticated: bool = False) -> Dict[str, Any]:
+    def request_backend(
+        self,
+        method: str,
+        path: str,
+        *,
+        authenticated: bool = True,
+        json_body: Optional[Dict[str, Any]] = None,
+        data: Optional[Dict[str, Any]] = None,
+        files: Optional[Dict[str, Tuple[str, bytes, str]]] = None,
+        timeout_s: float = 10.0,
+    ) -> Dict[str, Any]:
+        """Execute a loopback HTTP request against the managed FastAPI backend."""
         if not self.base_url:
-            return {"ok": False, "status_code": None, "error": "Backend not started."}
+            return {"ok": False, "status_code": 503, "headers": {}, "content": b"", "error": "Backend not started."}
         headers: Dict[str, str] = {}
         if authenticated:
             headers["X-API-Key"] = self.api_key
         try:
-            with httpx.Client(timeout=3.0, trust_env=False) as client:
-                resp = client.get(f"{self.base_url}{path}", headers=headers)
-            try:
-                body = resp.json()
-            except ValueError:
-                body = {"raw": resp.text}
-            return {"ok": 200 <= resp.status_code < 300, "status_code": resp.status_code, "data": body}
+            with httpx.Client(timeout=timeout_s, trust_env=False) as client:
+                resp = client.request(
+                    method.upper(),
+                    f"{self.base_url}{path}",
+                    headers=headers,
+                    json=json_body,
+                    data=data,
+                    files=files,
+                )
+            parsed_json: Optional[Dict[str, Any]] = None
+            ctype = resp.headers.get("content-type", "").lower()
+            if "application/json" in ctype or resp.content.startswith(b"{"):
+                try:
+                    raw = resp.json()
+                    if isinstance(raw, dict):
+                        parsed_json = raw
+                except ValueError:
+                    parsed_json = None
+            return {
+                "ok": 200 <= resp.status_code < 300,
+                "status_code": resp.status_code,
+                "headers": dict(resp.headers),
+                "content": resp.content,
+                "json": parsed_json,
+            }
         except httpx.HTTPError as exc:
-            return {"ok": False, "status_code": None, "error": str(exc)}
+            return {"ok": False, "status_code": 502, "headers": {}, "content": b"", "error": str(exc)}
+
+    def query_json(self, path: str, *, authenticated: bool = False) -> Dict[str, Any]:
+        res = self.request_backend("GET", path, authenticated=authenticated, timeout_s=3.0)
+        if "error" in res:
+            return {"ok": False, "status_code": None, "error": res["error"]}
+        body = res.get("json")
+        if body is None:
+            raw_text = (res.get("content") or b"").decode("utf-8", errors="replace")
+            body = {"raw": raw_text}
+        return {"ok": bool(res["ok"]), "status_code": res["status_code"], "data": body}
 
     def _close_log_handle_unlocked(self) -> None:
         if self._log_fh is not None:
@@ -632,6 +687,292 @@ class DesktopUIServer:
         self._server: Optional[ThreadingHTTPServer] = None
         self._thread: Optional[threading.Thread] = None
         self.port: Optional[int] = None
+        self._studio_lock = threading.Lock()
+        self._active_syntheses = 0
+
+    def is_synthesis_in_progress(self) -> bool:
+        with self._studio_lock:
+            return self._active_syntheses > 0
+
+    def save_generated_wav(self, wav_bytes: bytes, *, language: str) -> Dict[str, Any]:
+        """Validate returned synthesis WAV and persist it atomically in AppData outputs_dir."""
+        val = validate_wav_bytes(
+            wav_bytes,
+            allowed_formats=(WAV_FORMAT_PCM, WAV_FORMAT_IEEE_FLOAT),
+            allowed_channels=(1,),
+        )
+        _assert_not_symlink_chain(self.paths.outputs_dir)
+        self.paths.ensure_dirs()
+
+        clean_lang = re.sub(r"[^a-z0-9_-]", "", (language or "en").strip().lower()) or "en"
+        stamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
+        filename = f"voxora_{stamp}_{clean_lang}_{secrets.token_hex(4)}.wav"
+        outputs_resolved = self.paths.outputs_dir.resolve(strict=False)
+        target = (outputs_resolved / filename).resolve(strict=False)
+        if target.parent != outputs_resolved or _is_reparse_or_symlink(target):
+            raise RuntimeError("Refusing unsafe generated audio output destination.")
+
+        tmp_path = outputs_resolved / f".{filename}.tmp.{os.getpid()}.{threading.get_ident()}"
+        tmp_path.write_bytes(wav_bytes)
+        os.replace(tmp_path, target)
+        return {
+            "filename": filename,
+            "audio_url": f"/desktop/api/outputs/{filename}",
+            "size_bytes": val.byte_size,
+            "duration_s": round(val.duration_s, 3),
+            "sample_rate": val.sample_rate,
+            "sha256": val.sha256,
+            "output_dir": str(outputs_resolved),
+        }
+
+    def list_studio_profiles(self) -> Tuple[int, Dict[str, Any]]:
+        """Query authorized voice profiles from the local backend without exposing API keys."""
+        if self.backend is None or not self.backend.is_running:
+            return int(HTTPStatus.SERVICE_UNAVAILABLE), {
+                "error": "BACKEND_OFFLINE",
+                "detail": self.backend_startup_error or "Local VOXORA backend is offline.",
+                "profiles": [],
+            }
+        res = self.backend.request_backend("GET", "/profiles", authenticated=True, timeout_s=5.0)
+        if not res["ok"]:
+            detail = (res.get("json") or {}).get("detail") or res.get("error") or "Unable to fetch profiles."
+            return int(res.get("status_code") or 502), {
+                "error": "PROFILE_FETCH_FAILED",
+                "detail": str(detail),
+                "profiles": [],
+            }
+        raw_profiles = (res.get("json") or {}).get("profiles") or []
+        profiles_out: List[Dict[str, Any]] = []
+        for meta in raw_profiles:
+            if not isinstance(meta, dict):
+                continue
+            pid = str(meta.get("profile_id") or "")
+            if not pid:
+                continue
+            authorized = VoiceProfileManager.is_authorized(meta)
+            tp_ok = VoiceProfileManager.is_third_party_consent_satisfied(meta)
+            profiles_out.append(
+                {
+                    "profile_id": pid,
+                    "name": str(meta.get("name") or pid),
+                    "status": str(meta.get("status") or "unknown"),
+                    "subject_type": str(meta.get("subject_type") or "self"),
+                    "third_party": bool(meta.get("third_party")),
+                    "spoken_consent_verified": meta.get("spoken_consent_verified"),
+                    "synthesizable": bool(authorized and tp_ok),
+                    "duration_seconds": meta.get("duration_seconds"),
+                    "sample_rate": meta.get("sample_rate"),
+                }
+            )
+        return int(HTTPStatus.OK), {"profiles": profiles_out}
+
+    def synthesize_studio(self, payload: Dict[str, Any]) -> Tuple[int, Dict[str, Any]]:
+        """Validate desktop Voice Studio request, invoke FastAPI synthesis, and save WAV to AppData."""
+        if self.backend is None or not self.backend.is_running:
+            return int(HTTPStatus.SERVICE_UNAVAILABLE), {
+                "error": "BACKEND_OFFLINE",
+                "detail": self.backend_startup_error or "Local VOXORA backend is not running.",
+            }
+
+        if not isinstance(payload, dict):
+            return int(HTTPStatus.BAD_REQUEST), {"error": "INVALID_INPUT", "detail": "Request JSON must be an object."}
+
+        text = payload.get("text")
+        if not isinstance(text, str) or not text.strip() or len(text) > 2000:
+            return int(HTTPStatus.BAD_REQUEST), {
+                "error": "INVALID_INPUT",
+                "detail": "Input text must be a non-empty string up to 2,000 characters.",
+            }
+
+        raw_lang = str(payload.get("language") or "en").strip()
+        lang_info = get_language_info(raw_lang)
+        if lang_info.get("tier") == "unsupported":
+            return int(HTTPStatus.BAD_REQUEST), {
+                "error": "INVALID_INPUT",
+                "detail": f"Unsupported language '{raw_lang}'. Choose Tamil (ta), English (en), or Tanglish (ta-en).",
+            }
+
+        raw_speed = payload.get("speed_ratio", 1.0)
+        if isinstance(raw_speed, bool):
+            return int(HTTPStatus.BAD_REQUEST), {"error": "INVALID_INPUT", "detail": "speed_ratio must be a number."}
+        try:
+            speed_ratio = float(raw_speed)
+        except (TypeError, ValueError):
+            return int(HTTPStatus.BAD_REQUEST), {"error": "INVALID_INPUT", "detail": "speed_ratio must be a number."}
+        if not math.isfinite(speed_ratio) or speed_ratio < 0.5 or speed_ratio > 2.0:
+            return int(HTTPStatus.BAD_REQUEST), {
+                "error": "INVALID_INPUT",
+                "detail": "speed_ratio must be finite and between 0.5 and 2.0.",
+            }
+
+        delivery_style = str(payload.get("delivery_style") or "normal").strip().lower()
+        if delivery_style not in ("normal", "whisper"):
+            return int(HTTPStatus.BAD_REQUEST), {
+                "error": "INVALID_INPUT",
+                "detail": "delivery_style must be 'normal' or 'whisper'.",
+            }
+
+        normalize_text = bool(payload.get("normalize_text", True))
+        normalize_loudness = bool(payload.get("normalize_loudness", False))
+        watermark = bool(payload.get("watermark", True))
+
+        profile_id = payload.get("voice_profile_id")
+        ref_b64 = payload.get("reference_audio_b64")
+        mode = str(payload.get("mode") or ("profile" if profile_id else "reference")).strip().lower()
+        if mode not in ("profile", "reference"):
+            return int(HTTPStatus.BAD_REQUEST), {
+                "error": "INVALID_INPUT",
+                "detail": "mode must be 'reference' or 'profile'.",
+            }
+
+        t0 = time.perf_counter()
+        with self._studio_lock:
+            self._active_syntheses += 1
+        try:
+            if mode == "profile":
+                if not isinstance(profile_id, str) or not _SAFE_PROFILE_ID_RE.match(profile_id.strip()):
+                    return int(HTTPStatus.BAD_REQUEST), {
+                        "error": "INVALID_INPUT",
+                        "detail": "A valid voice_profile_id is required in profile synthesis mode.",
+                    }
+                params: Dict[str, Any] = {
+                    "language": lang_info["code"],
+                    "normalize_text": normalize_text,
+                    "speed_ratio": speed_ratio,
+                    "normalize_loudness": normalize_loudness,
+                    "watermark": watermark,
+                    "format": "wav",
+                    "use_context": "tts_synthesis",
+                }
+                if delivery_style == "whisper":
+                    params["expressive_emotion"] = "whisper"
+
+                res = self.backend.request_backend(
+                    "POST",
+                    "/synthesize/long",
+                    authenticated=True,
+                    json_body={
+                        "text": text,
+                        "voice_profile_id": profile_id.strip(),
+                        "params": params,
+                    },
+                    timeout_s=180.0,
+                )
+            else:
+                if payload.get("consent_confirmed") is not True:
+                    return int(HTTPStatus.FORBIDDEN), {
+                        "error": "CONSENT_REQUIRED",
+                        "detail": "Confirm explicit voice-owner consent before synthesizing speech.",
+                    }
+                subject_type = str(payload.get("subject_type") or "self").strip().lower()
+                if subject_type != "self":
+                    return int(HTTPStatus.FORBIDDEN), {
+                        "error": "CONSENT_REQUIRED",
+                        "detail": (
+                            "Direct reference audio mode is limited to your own voice (subject_type='self'). "
+                            "Third-party voices require enrolled spoken-consent verification."
+                        ),
+                    }
+                if not isinstance(ref_b64, str) or not ref_b64.strip():
+                    return int(HTTPStatus.BAD_REQUEST), {
+                        "error": "INVALID_INPUT",
+                        "detail": "Select a WAV reference audio clip (5-60s, >= 16 kHz) before synthesizing.",
+                    }
+                clean_b64 = ref_b64.strip()
+                if "," in clean_b64 and clean_b64.lower().startswith("data:"):
+                    clean_b64 = clean_b64.split(",", 1)[1]
+                try:
+                    audio_bytes = base64.b64decode(clean_b64, validate=True)
+                except (binascii.Error, ValueError):
+                    return int(HTTPStatus.BAD_REQUEST), {
+                        "error": "INVALID_INPUT",
+                        "detail": "Malformed base64 reference audio payload.",
+                    }
+                if not audio_bytes:
+                    return int(HTTPStatus.BAD_REQUEST), {
+                        "error": "INVALID_INPUT",
+                        "detail": "Uploaded reference audio payload is empty.",
+                    }
+                if len(audio_bytes) > _MAX_DESKTOP_UPLOAD_BYTES:
+                    return int(HTTPStatus.REQUEST_ENTITY_TOO_LARGE), {
+                        "error": "PAYLOAD_TOO_LARGE",
+                        "detail": f"Reference audio exceeds maximum {_MAX_DESKTOP_UPLOAD_BYTES // (1024 * 1024)} MB limit.",
+                    }
+
+                ref_text = payload.get("reference_text")
+                clean_ref_text = ref_text.strip() if isinstance(ref_text, str) and ref_text.strip() else ""
+                if len(clean_ref_text) > 2000:
+                    return int(HTTPStatus.BAD_REQUEST), {
+                        "error": "INVALID_INPUT",
+                        "detail": "Reference transcript must be <= 2,000 characters.",
+                    }
+
+                raw_fname = Path(str(payload.get("reference_filename") or "reference.wav")).name
+                safe_fname = raw_fname if _SAFE_WAV_NAME_RE.match(raw_fname) else "reference.wav"
+
+                form_data: Dict[str, Any] = {
+                    "text": text,
+                    "language": lang_info["code"],
+                    "normalize_text": "true" if normalize_text else "false",
+                    "speed_ratio": str(speed_ratio),
+                    "expressive_emotion": delivery_style,
+                    "normalize_loudness": "true" if normalize_loudness else "false",
+                    "watermark": "true" if watermark else "false",
+                    "subject_type": "self",
+                    "consent_confirmed": "true",
+                    "statement_version": "ws13.2-self-zero-shot-v1",
+                    "scope": "tts_synthesis",
+                }
+                if clean_ref_text:
+                    form_data["reference_text"] = clean_ref_text
+
+                res = self.backend.request_backend(
+                    "POST",
+                    "/synthesize/zero-shot",
+                    authenticated=True,
+                    data=form_data,
+                    files={"file": (safe_fname, audio_bytes, "audio/wav")},
+                    timeout_s=180.0,
+                )
+
+            if not res["ok"]:
+                err_json = res.get("json") or {}
+                detail = err_json.get("detail") or err_json.get("message") or res.get("error") or "Synthesis failed."
+                status_code = int(res.get("status_code") or 500)
+                return status_code, {
+                    "error": "SYNTHESIS_FAILED",
+                    "detail": redact_sensitive_text(str(detail), self.backend._secrets_to_scrub()),
+                }
+
+            try:
+                saved = self.save_generated_wav(res["content"], language=lang_info["code"])
+            except (InvalidInputError, RuntimeError, OSError) as exc:
+                return int(HTTPStatus.INTERNAL_SERVER_ERROR), {
+                    "error": "OUTPUT_SAVE_FAILED",
+                    "detail": f"Synthesis returned invalid WAV or failed to write output: {exc}",
+                }
+
+            elapsed_s = round(time.perf_counter() - t0, 3)
+            prov_header = (res.get("headers") or {}).get("x-voxora-provenance")
+            self.log_event(
+                f"Studio synthesis saved {saved['filename']} "
+                f"(lang={lang_info['code']}, chars={len(text)}, duration_s={saved['duration_s']}, elapsed_s={elapsed_s})"
+            )
+            return int(HTTPStatus.OK), {
+                "ok": True,
+                **saved,
+                "language": lang_info["code"],
+                "language_name": lang_info.get("name"),
+                "speed_ratio": speed_ratio,
+                "delivery_style": delivery_style,
+                "normalize_text": normalize_text,
+                "normalize_loudness": normalize_loudness,
+                "watermark_present": bool(prov_header) or watermark,
+                "elapsed_s": elapsed_s,
+            }
+        finally:
+            with self._studio_lock:
+                self._active_syntheses = max(0, self._active_syntheses - 1)
 
     @property
     def url(self) -> str:
@@ -669,21 +1010,48 @@ class DesktopUIServer:
             else {"ok": False, "status_code": None, "data": {}}
         )
 
-        # Truthful demo mode: active when GPU/model weights absent or backend studio wiring is not complete
+        ready_checks = (ready_res.get("data") or {}).get("checks") or {}
+        model_loaded = bool(ready_checks.get("model_loaded", False))
+        backend_running = bool(self.backend is not None and self.backend.is_running)
+
+        # Truthful capability / Demo Mode evaluation
         demo_reasons: List[str] = []
         if not hardware["cuda_available"]:
-            demo_reasons.append("NVIDIA CUDA GPU not detected")
+            demo_reasons.append("NVIDIA CUDA GPU not detected (CPU synthesis is unsupported)")
+        if not hardware["omnivoice_package_installed"]:
+            demo_reasons.append("OmniVoice package is not installed in runtime")
         if not hardware["omnivoice_weights_present"]:
             demo_reasons.append("OmniVoice model weights not installed in AppData model directory")
-        demo_reasons.append("WS13.1 Desktop Shell milestone (Voice Studio & Profile actions wire in WS13.2–WS13.3)")
+        if not backend_running:
+            demo_reasons.append("Local VOXORA synthesis backend is offline")
+
+        synthesis_ready = bool(
+            backend_running
+            and hardware["cuda_available"]
+            and hardware["omnivoice_package_installed"]
+            and hardware["omnivoice_weights_present"]
+        )
 
         library_files: List[Dict[str, Any]] = []
         if self.paths.outputs_dir.is_dir():
-            for p in sorted(self.paths.outputs_dir.glob("*.wav")):
-                if p.is_file() and not p.is_symlink():
-                    library_files.append(
-                        {"name": p.name, "size_bytes": p.stat().st_size}
-                    )
+            wav_candidates = [
+                p
+                for p in self.paths.outputs_dir.glob("*.wav")
+                if p.is_file() and not _is_reparse_or_symlink(p) and _SAFE_WAV_NAME_RE.match(p.name)
+            ]
+            wav_candidates.sort(key=lambda p: p.stat().st_mtime, reverse=True)
+            for p in wav_candidates:
+                st = p.stat()
+                library_files.append(
+                    {
+                        "name": p.name,
+                        "size_bytes": st.st_size,
+                        "audio_url": f"/desktop/api/outputs/{p.name}",
+                        "modified_at": datetime.fromtimestamp(st.st_mtime, tz=timezone.utc).strftime(
+                            "%Y-%m-%d %H:%M:%S UTC"
+                        ),
+                    }
+                )
 
         scrub = [self.session_token]
         if self.backend is not None:
@@ -698,15 +1066,17 @@ class DesktopUIServer:
                 "shell": "pywebview (WebView2)",
             },
             "demo_mode": {
-                "active": True,
-                "synthesis_ready": False,
+                "active": not synthesis_ready,
+                "synthesis_ready": synthesis_ready,
                 "reasons": demo_reasons,
             },
             "backend": {
-                "running": bool(self.backend is not None and self.backend.is_running),
+                "running": backend_running,
                 "loopback_host": "127.0.0.1",
                 "port": self.backend.port if self.backend is not None else None,
                 "startup_error": self.backend_startup_error,
+                "model_loaded": model_loaded,
+                "synthesis_in_progress": self.is_synthesis_in_progress(),
                 "health": health_res,
                 "ready": ready_res,
                 "languages": languages_res.get("data", {}) if languages_res.get("ok") else {},
@@ -737,8 +1107,12 @@ class DesktopUIServer:
             "logs": {
                 "desktop_tail": _read_redacted_log_tail(self.desktop_log_path, max_lines=40, secrets_to_scrub=tuple(scrub)),
                 "backend_tail": (
-                    _read_redacted_log_tail(self.backend.backend_log_path, max_lines=40, secrets_to_scrub=tuple(scrub))
-                    if self.backend is not None
+                    _read_redacted_log_tail(
+                        backend_log,
+                        max_lines=40,
+                        secrets_to_scrub=tuple(scrub),
+                    )
+                    if (backend_log := getattr(self.backend, "backend_log_path", None)) is not None
                     else []
                 ),
             },
@@ -783,12 +1157,21 @@ class _DesktopHTTPHandler(BaseHTTPRequestHandler):
     def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
         return
 
-    def _send_headers(self, status: int, content_type: str, length: int) -> None:
+    def _send_headers(
+        self,
+        status: int,
+        content_type: str,
+        length: int,
+        extra_headers: Optional[Dict[str, str]] = None,
+    ) -> None:
         self.send_response(status)
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(length))
         for k, v in _SECURITY_HEADERS.items():
             self.send_header(k, v)
+        if extra_headers:
+            for k, v in extra_headers.items():
+                self.send_header(k, v)
         self.end_headers()
 
     def _send_json(self, status: int, payload: Dict[str, Any]) -> None:
@@ -832,6 +1215,29 @@ class _DesktopHTTPHandler(BaseHTTPRequestHandler):
         self._send_headers(HTTPStatus.OK, ctype, len(data))
         self.wfile.write(data)
 
+    def _serve_output_wav(self, raw_name: str, *, as_download: bool = False) -> None:
+        name = unquote(raw_name)
+        if "/" in name or "\\" in name or ".." in name or "\x00" in name or not _SAFE_WAV_NAME_RE.match(name):
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": "INVALID_FILENAME", "detail": "Invalid WAV filename."})
+            return
+        try:
+            _assert_not_symlink_chain(self.ui_server.paths.outputs_dir)
+        except RuntimeError:
+            self._send_json(HTTPStatus.FORBIDDEN, {"error": "FORBIDDEN", "detail": "Unsafe outputs path."})
+            return
+        outputs_resolved = self.ui_server.paths.outputs_dir.resolve(strict=False)
+        candidate = (outputs_resolved / name).resolve(strict=False)
+        if candidate.parent != outputs_resolved:
+            self._send_json(HTTPStatus.FORBIDDEN, {"error": "FORBIDDEN"})
+            return
+        if not candidate.is_file() or _is_reparse_or_symlink(candidate):
+            self._send_json(HTTPStatus.NOT_FOUND, {"error": "NOT_FOUND", "detail": "Output audio file not found."})
+            return
+        data = candidate.read_bytes()
+        disp = f'attachment; filename="{name}"' if as_download else f'inline; filename="{name}"'
+        self._send_headers(HTTPStatus.OK, "audio/wav", len(data), extra_headers={"Content-Disposition": disp})
+        self.wfile.write(data)
+
     def do_GET(self) -> None:  # noqa: N802
         if not self._is_host_allowed():
             self._send_json(
@@ -853,6 +1259,15 @@ class _DesktopHTTPHandler(BaseHTTPRequestHandler):
             if path == "/desktop/api/status":
                 self._send_json(HTTPStatus.OK, self.ui_server.build_status_payload())
                 return
+            if path == "/desktop/api/studio/profiles":
+                status_code, payload = self.ui_server.list_studio_profiles()
+                self._send_json(status_code, payload)
+                return
+            if path.startswith("/desktop/api/outputs/"):
+                qs = parse_qs(parsed.query)
+                dl = qs.get("download", ["0"])[0] in ("1", "true", "yes")
+                self._serve_output_wav(path[len("/desktop/api/outputs/") :], as_download=dl)
+                return
             self._send_json(HTTPStatus.NOT_FOUND, {"error": "NOT_FOUND"})
             return
 
@@ -866,3 +1281,56 @@ class _DesktopHTTPHandler(BaseHTTPRequestHandler):
             self._serve_file(_ASSETS_DIR, path[len("/assets/") :])
             return
         self._send_json(HTTPStatus.NOT_FOUND, {"error": "NOT_FOUND"})
+
+    def do_POST(self) -> None:  # noqa: N802
+        if not self._is_host_allowed():
+            self._send_json(
+                HTTPStatus.FORBIDDEN,
+                {"error": "FORBIDDEN_HOST", "detail": "Missing or disallowed HTTP Host header."},
+            )
+            return
+
+        path = urlsplit(self.path).path
+        if not path.startswith("/desktop/api/"):
+            self._send_json(HTTPStatus.NOT_FOUND, {"error": "NOT_FOUND"})
+            return
+
+        if not self._is_session_authorized():
+            self._send_json(
+                HTTPStatus.UNAUTHORIZED,
+                {"error": "UNAUTHORIZED", "detail": "Missing or invalid desktop session token."},
+            )
+            return
+
+        if path != "/desktop/api/studio/synthesize":
+            self._send_json(HTTPStatus.NOT_FOUND, {"error": "NOT_FOUND"})
+            return
+
+        raw_cl = (self.headers.get("Content-Length") or "").strip()
+        try:
+            content_length = int(raw_cl)
+        except ValueError:
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": "INVALID_INPUT", "detail": "Invalid Content-Length."})
+            return
+        if content_length <= 0:
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": "INVALID_INPUT", "detail": "Request body is empty."})
+            return
+        if content_length > _MAX_SYNTH_JSON_BYTES:
+            self._send_json(
+                HTTPStatus.REQUEST_ENTITY_TOO_LARGE,
+                {"error": "PAYLOAD_TOO_LARGE", "detail": "Request payload exceeds desktop upload limit."},
+            )
+            return
+
+        raw_body = self.rfile.read(content_length)
+        if len(raw_body) != content_length:
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": "INVALID_INPUT", "detail": "Truncated request body."})
+            return
+        try:
+            payload = json.loads(raw_body.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": "INVALID_INPUT", "detail": "Malformed JSON payload."})
+            return
+
+        status_code, resp_payload = self.ui_server.synthesize_studio(payload)
+        self._send_json(status_code, resp_payload)

@@ -1,8 +1,9 @@
 import hashlib
 import os
 from pathlib import Path
+import stat
 import threading
-from typing import Any, Dict, Iterator, List, Optional, Tuple
+from typing import Any, Dict, Iterator, List, Optional, Tuple, Union
 
 import numpy as np
 import torch
@@ -27,6 +28,76 @@ from engine.provider.streaming import (
     crossfade_wav_chunks,
     plan_streaming_chunks,
 )
+
+
+ENV_MODEL_DIR = "VOXORA_MODEL_DIR"
+ENV_REQUIRE_LOCAL_WEIGHTS = "VOXORA_REQUIRE_LOCAL_WEIGHTS"
+
+
+def _is_reparse_or_symlink(path: Path) -> bool:
+    """Detect POSIX/Windows symlinks and NTFS directory junctions/reparse points safely."""
+    if path.is_symlink():
+        return True
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return False
+    if stat.S_ISLNK(st.st_mode):
+        return True
+    reparse_attr = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0)
+    if reparse_attr and (getattr(st, "st_file_attributes", 0) & reparse_attr):
+        return True
+    if getattr(st, "st_reparse_tag", 0) != 0:
+        return True
+    return False
+
+
+def _assert_safe_model_path(path: Path) -> None:
+    """Reject symlink or reparse-point components along a local model directory chain."""
+    abs_path = Path(os.path.abspath(os.fspath(path)))
+    for candidate in (abs_path, *abs_path.parents):
+        if _is_reparse_or_symlink(candidate):
+            raise ModelLoadingError(f"Symlink or reparse-point model path rejected: {candidate}")
+
+
+def is_local_weights_required() -> bool:
+    """Return True when desktop/offline mode requires pre-installed local model weights."""
+    return os.getenv(ENV_REQUIRE_LOCAL_WEIGHTS, "").strip().lower() in ("1", "true", "yes")
+
+
+def resolve_omnivoice_model_path(explicit_path: Optional[str] = None) -> str:
+    """Resolve OmniVoice model path honoring VOXORA_MODEL_DIR without enabling auto-downloads."""
+    if isinstance(explicit_path, str) and explicit_path.strip():
+        candidate = Path(explicit_path.strip())
+        _assert_safe_model_path(candidate)
+        return str(candidate)
+
+    env_dir = os.getenv(ENV_MODEL_DIR, "").strip()
+    if env_dir:
+        base = Path(env_dir)
+        _assert_safe_model_path(base)
+        if (base / "config.json").is_file() or any(base.glob("*.safetensors")):
+            return str(base)
+        omni_sub = base / "OmniVoice"
+        _assert_safe_model_path(omni_sub)
+        return str(omni_sub)
+
+    return "models/OmniVoice"
+
+
+def has_local_omnivoice_weights(model_path: Optional[Union[str, Path]] = None) -> bool:
+    """Return True iff local OmniVoice config.json and safetensors weights exist safely on disk."""
+    try:
+        resolved = Path(resolve_omnivoice_model_path(str(model_path) if model_path is not None else None))
+    except ModelLoadingError:
+        return False
+    if not resolved.is_dir():
+        return False
+    cfg = resolved / "config.json"
+    if not cfg.is_file() or _is_reparse_or_symlink(cfg):
+        return False
+    weights = [resolved / "model.safetensors", *resolved.glob("*.safetensors")]
+    return any(w.is_file() and not _is_reparse_or_symlink(w) for w in weights)
 
 
 class OmniVoiceAdapter(VoiceProvider):
@@ -55,21 +126,39 @@ class OmniVoiceAdapter(VoiceProvider):
         with self._cache_lock:
             self._prompt_cache.clear()
 
-    def preload(self, model_path: str = "models/OmniVoice") -> None:
+    def preload(self, model_path: Optional[str] = None) -> None:
         """Preload OmniVoice onto CUDA upfront to eliminate first-request cold start (T4.3)."""
         if self.model is not None:
             return
         if not self.resource_monitor.is_gpu_available(model_loaded=False):
-            raise ResourceExhaustedError(
-                f"GPU resources insufficient to preload model (< {self.resource_monitor.min_free_vram_gb} GB free)"
+            reason = (
+                "CUDA GPU unavailable; CPU synthesis is not supported"
+                if not torch.cuda.is_available()
+                else f"free VRAM below {self.resource_monitor.min_free_vram_gb} GB policy threshold"
             )
-        from omnivoice import OmniVoice
+            raise ResourceExhaustedError(f"GPU resources insufficient to preload model ({reason}).")
 
-        self.model = OmniVoice.from_pretrained(
-            model_path,
-            torch_dtype=torch.float16,
-            device_map="cuda:0",
-        )
+        resolved_path = resolve_omnivoice_model_path(model_path)
+        if is_local_weights_required() and not has_local_omnivoice_weights(resolved_path):
+            raise ModelLoadingError(
+                f"OmniVoice model weights are missing in '{resolved_path}'. "
+                "Place licensed CC-BY-NC weights there manually; automatic download is disabled."
+            )
+
+        try:
+            from omnivoice import OmniVoice
+
+            self.model = OmniVoice.from_pretrained(
+                resolved_path,
+                torch_dtype=torch.float16,
+                device_map="cuda:0",
+            )
+        except Exception as e:
+            if "CUDA out of memory" in str(e):
+                raise RuntimeError("CUDA out of memory") from e
+            if isinstance(e, ModelLoadingError):
+                raise
+            raise ModelLoadingError(f"Failed to load OmniVoice model from {resolved_path}: {e}") from e
 
     @staticmethod
     def _prepare_text_and_controls(
@@ -174,9 +263,12 @@ class OmniVoiceAdapter(VoiceProvider):
                     if model_loaded
                     else self.resource_monitor.min_free_vram_gb
                 )
-                raise ResourceExhaustedError(
-                    f"GPU resources insufficient - free VRAM below {req_gb} GB policy threshold"
+                reason = (
+                    f"CUDA GPU unavailable or free VRAM below {req_gb} GB threshold (CPU synthesis is not supported)"
+                    if not torch.cuda.is_available()
+                    else f"free VRAM below {req_gb} GB policy threshold (CPU synthesis is not supported)"
                 )
+                raise ResourceExhaustedError(f"GPU resources insufficient - {reason}")
 
             return self._run_inference(target_text, voice_profile, **run_kwargs)
 
@@ -253,7 +345,12 @@ class OmniVoiceAdapter(VoiceProvider):
 
             model_loaded = self.model is not None
             if not self.resource_monitor.is_gpu_available(model_loaded=model_loaded):
-                raise ResourceExhaustedError("GPU resources insufficient during streaming synthesis.")
+                reason = (
+                    "CUDA GPU unavailable or free VRAM below policy threshold (CPU synthesis is not supported)"
+                    if not torch.cuda.is_available()
+                    else "free VRAM below policy threshold (CPU synthesis is not supported)"
+                )
+                raise ResourceExhaustedError(f"GPU resources insufficient during streaming synthesis ({reason}).")
 
             chunk_speed = extra.get("speed")
             chunk_instruct = extra.get("instruct")
@@ -410,9 +507,14 @@ class OmniVoiceAdapter(VoiceProvider):
                 ref_audio = self._resolve_reference_audio(voice_profile, profile_manager)
 
         target_language = language or voice_profile.get("language", "English")
-        model_path = voice_profile.get("model_path", "models/OmniVoice")
+        model_path = resolve_omnivoice_model_path(voice_profile.get("model_path"))
 
         if self.model is None:
+            if is_local_weights_required() and not has_local_omnivoice_weights(model_path):
+                raise ModelLoadingError(
+                    f"OmniVoice model weights are missing in '{model_path}'. "
+                    "Place licensed CC-BY-NC weights there manually; automatic download is disabled."
+                )
             try:
                 from omnivoice import OmniVoice
                 self.model = OmniVoice.from_pretrained(

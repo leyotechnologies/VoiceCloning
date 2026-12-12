@@ -231,6 +231,8 @@ def build_readiness_status(
     master_key_configured: bool,
     auth_configured: bool,
     is_production: bool,
+    model_weights_present: Optional[bool] = None,
+    model_dir: Optional[str] = None,
 ) -> Tuple[int, Dict[str, Any]]:
     """Compute /ready readiness probe status code (200 or 503) and JSON payload."""
     env_name = os.getenv("VOXORA_ENV", "development").strip().lower() or "development"
@@ -253,19 +255,25 @@ def build_readiness_status(
     if os.getenv("VOXORA_REQUIRE_GPU") == "1" and not gpu_available:
         issues.append("VOXORA_REQUIRE_GPU=1 is set but CUDA GPU is unavailable")
 
+    checks: Dict[str, Any] = {
+        "storage_writable": storage_writable,
+        "master_key_configured": master_key_configured,
+        "auth_configured": auth_configured,
+        "model_loaded": model_loaded,
+        "gpu_available": gpu_available,
+    }
+    if model_weights_present is not None:
+        checks["model_weights_present"] = bool(model_weights_present)
+    if model_dir is not None:
+        checks["model_dir"] = str(model_dir)
+
     ready = len(issues) == 0
     payload = {
         "status": "ready" if ready else "not_ready",
         "ready": ready,
         "service": "VOXORA Voice Engine",
         "env": env_name,
-        "checks": {
-            "storage_writable": storage_writable,
-            "master_key_configured": master_key_configured,
-            "auth_configured": auth_configured,
-            "model_loaded": model_loaded,
-            "gpu_available": gpu_available,
-        },
+        "checks": checks,
         "issues": issues,
     }
     return (200 if ready else 503), payload
