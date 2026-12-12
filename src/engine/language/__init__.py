@@ -14,6 +14,7 @@ from engine.language.rewriter import (
     VALID_REGISTERS,
     BaseTextRewriter,
     GeminiTextRewriter,
+    OpenAICompatibleTextRewriter,
     RuleBasedTextRewriter,
     build_text_rewriter,
 )
@@ -22,6 +23,7 @@ __all__ = [
     "BaseTextRewriter",
     "GeminiTextRewriter",
     "LANGUAGE_REGISTRY",
+    "OpenAICompatibleTextRewriter",
     "RuleBasedTextRewriter",
     "VALID_REGISTERS",
     "apply_pronunciation_lexicon",

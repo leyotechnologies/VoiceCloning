@@ -1,3 +1,45 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "voxora"
+version = "0.1.0"
+description = "Consent-enforced multilingual voice cloning engine, API, CLI, and Python SDK"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "fastapi>=0.115.0",
+    "uvicorn>=0.30.0",
+    "pydantic>=2.8.0",
+    "httpx>=0.27.0",
+    "websockets>=13.0",
+    "python-multipart>=0.0.9",
+    "cryptography>=42.0.0",
+    "numpy>=1.26.0",
+    "scipy>=1.11.0",
+    "soundfile>=0.12.1",
+    "pydub>=0.25.1",
+]
+
+[project.scripts]
+voxora = "voxora_cli:main"
+
+[project.optional-dependencies]
+desktop = ["pywebview>=5.0"]
+
+[project.gui-scripts]
+voxora-desktop = "desktop.launcher:main"
+
+[tool.setuptools]
+package-dir = {"" = "src"}
+py-modules = ["voxora_cli", "voxora_client"]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+include = ["api*", "engine*", "desktop*"]
+exclude = ["tests*"]
+
 [tool.pytest.ini_options]
 pythonpath = ["src"]
 testpaths = ["src/tests"]

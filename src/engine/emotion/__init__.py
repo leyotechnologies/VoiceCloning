@@ -1,17 +1,65 @@
-"""Expressive controls package (T5.1-T5.4)."""
+"""Expressive controls package (T5.1-T5.4) and WS12 emotion contract schemas."""
 
 from engine.emotion.controller import (
+    DEFAULT_EMOTION_SPEEDS,
     SUPPORTED_EMOTIONS,
+    EmotionController,
     EmotionPlan,
     analyze_text_sentiment,
     estimate_audio_emotion_features,
     plan_expressive_controls,
 )
+from engine.emotion.schemas import (
+    EmotionDecision,
+    EmotionPrediction,
+    EmotionScore,
+    EmotionSegmentTimestamp,
+    apply_automatic_predictions,
+    resolve_emotion_decision,
+)
+from engine.emotion.taxonomy import (
+    ENV_WS12_EMOTION_ENABLED,
+    WS12_CONTEXTUAL_TAGS,
+    WS12_DELIVERY_STYLES,
+    WS12_EMOTION_LABELS,
+    WS12_LANGUAGES,
+    WS12_MODALITIES,
+    WS12_PREDICTION_LABELS,
+    WS12_UNDETERMINED_LABELS,
+    is_ws12_emotion_enabled,
+    legacy_control_to_ws12,
+    normalize_contextual_tag,
+    normalize_delivery_style,
+    normalize_emotion_label,
+    normalize_ws12_language,
+)
 
 __all__ = [
+    "DEFAULT_EMOTION_SPEEDS",
+    "ENV_WS12_EMOTION_ENABLED",
+    "EmotionController",
+    "EmotionDecision",
     "EmotionPlan",
+    "EmotionPrediction",
+    "EmotionScore",
+    "EmotionSegmentTimestamp",
     "SUPPORTED_EMOTIONS",
+    "WS12_CONTEXTUAL_TAGS",
+    "WS12_DELIVERY_STYLES",
+    "WS12_EMOTION_LABELS",
+    "WS12_LANGUAGES",
+    "WS12_MODALITIES",
+    "WS12_PREDICTION_LABELS",
+    "WS12_UNDETERMINED_LABELS",
     "analyze_text_sentiment",
+    "apply_automatic_predictions",
     "estimate_audio_emotion_features",
+    "is_ws12_emotion_enabled",
+    "legacy_control_to_ws12",
+    "normalize_contextual_tag",
+    "normalize_delivery_style",
+    "normalize_emotion_label",
+    "normalize_ws12_language",
     "plan_expressive_controls",
+    "resolve_emotion_decision",
 ]

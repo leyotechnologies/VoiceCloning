@@ -1,0 +1,455 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>VOXORA — AI Voice Studio</title>
+  <link rel="icon" type="image/png" href="/assets/voxora.png" />
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <a class="skip-link" href="#main-content">Skip to main content</a>
+  <div class="app-shell">
+    <aside class="sidebar" aria-label="Primary Navigation">
+      <div class="brand-lockup">
+        <img class="brand-logo" src="/assets/voxora_mark.svg" alt="VOXORA" width="38" height="38" />
+        <div class="brand-text">
+          <span class="brand-name">VOXORA</span>
+          <span class="brand-sub">AI Voice Studio</span>
+        </div>
+      </div>
+
+      <nav class="nav-list" id="nav-list">
+        <button type="button" class="nav-item active" data-route="dashboard" aria-current="page">
+          <span class="nav-dot"></span><span>Dashboard</span>
+        </button>
+        <button type="button" class="nav-item" data-route="voice-studio">
+          <span class="nav-dot"></span><span>Voice Studio</span>
+        </button>
+        <button type="button" class="nav-item" data-route="voice-profiles">
+          <span class="nav-dot"></span><span>Voice Profiles</span>
+        </button>
+        <button type="button" class="nav-item" data-route="emotion-studio">
+          <span class="nav-dot"></span><span>Emotion Studio</span>
+        </button>
+        <button type="button" class="nav-item" data-route="audio-library">
+          <span class="nav-dot"></span><span>Audio Library</span>
+        </button>
+        <button type="button" class="nav-item" data-route="model-manager">
+          <span class="nav-dot"></span><span>Model Manager</span>
+        </button>
+        <button type="button" class="nav-item" data-route="diagnostics">
+          <span class="nav-dot"></span><span>System Diagnostics</span>
+        </button>
+        <button type="button" class="nav-item" data-route="settings">
+          <span class="nav-dot"></span><span>Settings</span>
+        </button>
+        <button type="button" class="nav-item" data-route="about">
+          <span class="nav-dot"></span><span>About VOXORA</span>
+        </button>
+      </nav>
+
+      <div class="sidebar-footer">
+        <div class="meta-row">
+          <span class="muted">Edition</span>
+          <span id="sidebar-version">v0.1.0 (WS13.1)</span>
+        </div>
+        <div class="meta-row">
+          <span class="muted">Isolation</span>
+          <span>Localhost Only</span>
+        </div>
+      </div>
+    </aside>
+
+    <div class="workspace">
+      <header class="topbar">
+        <div class="topbar-title">
+          <h1 id="page-title">Dashboard</h1>
+          <p id="page-subtitle">Workspace overview, runtime health, and hardware capabilities</p>
+        </div>
+        <div class="topbar-status">
+          <span class="badge badge-warn" id="badge-demo">Demo Mode</span>
+          <span class="badge badge-neutral" id="badge-engine">Engine: Checking...</span>
+          <span class="badge badge-neutral" id="badge-gpu">Hardware: Checking...</span>
+          <button type="button" class="btn-secondary" id="btn-refresh">Refresh Status</button>
+        </div>
+      </header>
+
+      <div class="banner-warn hidden" id="demo-banner" role="status">
+        <strong>Demo Mode Active:</strong>
+        <span id="demo-banner-text">
+          Real AI synthesis weights or interactive studio endpoints are not configured yet. Simulated previews never claim live AI voice cloning.
+        </span>
+      </div>
+
+      <div class="banner-error hidden" id="error-banner" role="alert">
+        <strong>Runtime Connection Notice:</strong>
+        <span id="error-banner-text">Unable to reach local VOXORA session status.</span>
+      </div>
+
+      <main class="content" id="main-content" tabindex="-1">
+        <!-- 1. Dashboard -->
+        <section class="view active" id="view-dashboard" data-view="dashboard">
+          <div class="hero-card">
+            <div>
+              <span class="eyebrow">Desktop Control Center</span>
+              <h2>Welcome to VOXORA — AI Voice Studio</h2>
+              <p class="lead">
+                Consent-first multilingual voice cloning studio for Tamil, English, and Tanglish running privately on your Windows PC.
+              </p>
+            </div>
+            <div class="hero-actions">
+              <button type="button" class="btn-primary" data-nav-jump="voice-studio">Open Voice Studio</button>
+              <button type="button" class="btn-secondary" data-nav-jump="diagnostics">System Diagnostics</button>
+            </div>
+          </div>
+
+          <div class="kpi-grid">
+            <article class="card">
+              <span class="card-label">Application Version</span>
+              <strong class="card-metric" id="dash-version">Loading...</strong>
+              <span class="card-note" id="dash-shell">pywebview (WebView2)</span>
+            </article>
+            <article class="card">
+              <span class="card-label">Backend Engine</span>
+              <strong class="card-metric" id="dash-engine">Loading...</strong>
+              <span class="card-note" id="dash-ready">Waiting for readiness probe</span>
+            </article>
+            <article class="card">
+              <span class="card-label">Hardware Compute</span>
+              <strong class="card-metric" id="dash-hardware">Loading...</strong>
+              <span class="card-note" id="dash-vram">Inspecting CUDA/CPU</span>
+            </article>
+            <article class="card">
+              <span class="card-label">Model Weights</span>
+              <strong class="card-metric" id="dash-model">Not Installed</strong>
+              <span class="card-note" id="dash-disk">Checking AppData storage</span>
+            </article>
+          </div>
+
+          <div class="two-col">
+            <article class="card">
+              <h3>Supported Languages (Engine Contract)</h3>
+              <p class="card-desc">Core target languages configured in VOXORA's language registry:</p>
+              <div class="chip-row" id="dash-languages">
+                <span class="chip">Tamil (ta)</span>
+                <span class="chip">English (en)</span>
+                <span class="chip">Tanglish (ta-en)</span>
+              </div>
+              <p class="muted-note">Live synthesis requires NVIDIA CUDA GPU + licensed OmniVoice weights.</p>
+            </article>
+            <article class="card">
+              <h3>Recent Synthesis History</h3>
+              <div class="empty-state" id="dash-history">
+                <strong>No synthesis runs recorded</strong>
+                <p>Use Voice Studio to generate Tamil, English, or Tanglish speech saved to your local outputs directory.</p>
+              </div>
+            </article>
+          </div>
+        </section>
+
+        <!-- 2. Voice Studio -->
+        <section class="view" id="view-voice-studio" data-view="voice-studio">
+          <div class="notice-card">
+            <div class="studio-status-strip">
+              <span class="pill-tag" id="studio-readiness-pill">WS13.2 Voice Studio — Checking Hardware</span>
+              <span class="badge badge-neutral" id="studio-model-state">Model: Checking...</span>
+              <span class="badge badge-neutral" id="studio-gpu-state">GPU: Checking...</span>
+            </div>
+            <p id="studio-readiness-note">
+              Supports Tamil (ta), English (en), and Tanglish (ta-en) synthesis on NVIDIA CUDA GPUs with locally installed CC-BY-NC OmniVoice weights. CPU fallback is not supported.
+            </p>
+          </div>
+
+          <div class="two-col">
+            <article class="card">
+              <h3>Speech Composition &amp; Voice Cloning</h3>
+
+              <fieldset class="mode-group">
+                <legend class="field-label">Voice Source</legend>
+                <div class="radio-row">
+                  <label class="radio-pill">
+                    <input type="radio" name="studio-mode" id="mode-reference" value="reference" checked />
+                    <span>Reference WAV (Zero-Shot Own Voice)</span>
+                  </label>
+                  <label class="radio-pill">
+                    <input type="radio" name="studio-mode" id="mode-profile" value="profile" />
+                    <span>Enrolled Backend Profile</span>
+                  </label>
+                </div>
+              </fieldset>
+
+              <div id="panel-ref-source" class="subpanel">
+                <label class="field-label" for="studio-ref-file">Reference WAV Audio (5–60s, PCM/float WAV, &gt;= 16 kHz, max 25 MB)</label>
+                <input id="studio-ref-file" type="file" accept=".wav,audio/wav" />
+                <p class="muted-note" id="studio-ref-file-info">No WAV file selected.</p>
+
+                <label class="field-label" for="studio-ref-text">Reference Transcript (Optional — improves voice cloning alignment)</label>
+                <input id="studio-ref-text" type="text" maxlength="2000" placeholder="Optional transcript matching the uploaded reference WAV..." />
+
+                <label class="check-row" for="studio-consent-confirm">
+                  <input id="studio-consent-confirm" type="checkbox" />
+                  <span>I confirm this is my own voice recording (<code>self</code>) and grant consent for local speech synthesis (<code>tts_synthesis</code>). Third-party voices require enrolled spoken verification.</span>
+                </label>
+              </div>
+
+              <div id="panel-profile-source" class="subpanel hidden">
+                <div class="inline-actions">
+                  <label class="field-label" for="studio-profile">Enrolled Voice Profile</label>
+                  <button type="button" class="btn-secondary btn-sm" id="btn-refresh-profiles">Refresh Profiles</button>
+                </div>
+                <select id="studio-profile">
+                  <option value="">Loading enrolled profiles...</option>
+                </select>
+                <p class="muted-note" id="studio-profile-note">Active owner profiles and spoken-verified third-party profiles appear here.</p>
+              </div>
+
+              <div class="inline-actions">
+                <label class="field-label" for="studio-text">Input Text (Tamil, English, or Tanglish)</label>
+                <span class="muted-note" id="studio-char-count">0 / 2000</span>
+              </div>
+              <textarea id="studio-text" rows="5" maxlength="2000" placeholder="Enter Tamil, English, or Tanglish text to synthesize..."></textarea>
+
+              <div class="form-row">
+                <div>
+                  <label class="field-label" for="studio-lang">Language</label>
+                  <select id="studio-lang">
+                    <option value="ta">Tamil (ta)</option>
+                    <option value="en" selected>English (en)</option>
+                    <option value="ta-en">Tanglish — Tamil/English Mix (ta-en)</option>
+                  </select>
+                </div>
+                <div>
+                  <label class="field-label" for="studio-delivery">Vocal Delivery Style</label>
+                  <select id="studio-delivery">
+                    <option value="normal" selected>Normal Delivery</option>
+                    <option value="whisper">Whisper Delivery (Native OmniVoice)</option>
+                  </select>
+                </div>
+              </div>
+
+              <div class="form-row">
+                <div>
+                  <div class="inline-actions">
+                    <label class="field-label" for="studio-speed">Speaking Speed (0.5x – 2.0x)</label>
+                    <span class="muted-note" id="studio-speed-val">1.00x</span>
+                  </div>
+                  <input id="studio-speed" type="range" min="0.5" max="2.0" step="0.05" value="1.0" />
+                </div>
+                <div class="checkbox-stack">
+                  <label class="check-row" for="studio-normalize-text">
+                    <input id="studio-normalize-text" type="checkbox" checked />
+                    <span>Normalize text &amp; transliterate Tanglish</span>
+                  </label>
+                  <label class="check-row" for="studio-normalize-loudness">
+                    <input id="studio-normalize-loudness" type="checkbox" />
+                    <span>Normalize output loudness (-18 dBFS)</span>
+                  </label>
+                </div>
+              </div>
+
+              <div class="studio-actions">
+                <button type="button" class="btn-primary" id="btn-synthesize">Synthesize Speech</button>
+              </div>
+              <div id="studio-status" class="studio-status hidden" role="status" aria-live="polite"></div>
+            </article>
+
+            <article class="card" id="studio-output-card">
+              <h3>Generated Audio Output &amp; Export</h3>
+              <div id="studio-output-empty" class="empty-state">
+                <strong>No synthesized output yet</strong>
+                <p>Generated 24 kHz mono PCM WAV files are saved in your per-user AppData outputs directory for in-app playback and export.</p>
+              </div>
+              <audio id="studio-audio" class="audio-player hidden" controls preload="metadata"></audio>
+              <div id="studio-output-meta" class="hidden">
+                <dl class="kv-list">
+                  <dt>Saved File</dt><dd id="out-filename">-</dd>
+                  <dt>Outputs Folder</dt><dd id="out-dir">-</dd>
+                  <dt>Duration / Rate</dt><dd id="out-format">-</dd>
+                  <dt>Generation Time</dt><dd id="out-elapsed">-</dd>
+                  <dt>Watermark</dt><dd id="out-watermark">-</dd>
+                </dl>
+                <div class="studio-actions">
+                  <a id="studio-download" class="btn-secondary action-link hidden" download>Download / Export WAV</a>
+                </div>
+              </div>
+            </article>
+          </div>
+        </section>
+
+        <!-- 3. Voice Profiles -->
+        <section class="view" id="view-voice-profiles" data-view="voice-profiles">
+          <div class="notice-card">
+            <span class="pill-tag">Not Connected Yet — WS13.3</span>
+            <p>Encrypted profile enrollment, spoken consent verification, data export, and revocation controls connect in WS13.3. No private voice recordings are bundled with VOXORA.</p>
+          </div>
+          <div class="two-col">
+            <article class="card">
+              <h3>Required Voice Sample Format</h3>
+              <ul class="clean-list">
+                <li><strong>Format:</strong> Uncompressed WAV (`PCM_16` or IEEE float), `>= 16 kHz` sample rate</li>
+                <li><strong>Duration:</strong> `5 – 60 seconds` in a quiet room (no overlapping speech or music)</li>
+                <li><strong>Storage:</strong> Encrypted at rest with AES-256-GCM inside your per-user `%LOCALAPPDATA%\VOXORA\storage` folder</li>
+              </ul>
+            </article>
+            <article class="card">
+              <h3>Consent & Ownership Rules</h3>
+              <ul class="clean-list">
+                <li>Only recordings authorized by the voice owner may be registered.</li>
+                <li>Third-party profiles require spoken consent challenge verification prior to synthesis.</li>
+                <li>Revoking or deleting a profile clears cached prompts and removes encrypted audio blobs with a SHA-256 receipt.</li>
+              </ul>
+            </article>
+          </div>
+        </section>
+
+        <!-- 4. Emotion Studio -->
+        <section class="view" id="view-emotion-studio" data-view="emotion-studio">
+          <div class="notice-card">
+            <span class="pill-tag">WS12.1.2 Contract Verified — Expression Models Coming Soon</span>
+            <p id="emotion-status-note">Loading canonical WS12 taxonomy...</p>
+          </div>
+          <div class="three-col">
+            <article class="card">
+              <h3>Canonical Emotion Taxonomy (8 Labels)</h3>
+              <p class="card-desc">Core emotion classes defined in `engine.emotion.taxonomy`:</p>
+              <div class="chip-row" id="emo-canonical"></div>
+            </article>
+            <article class="card">
+              <h3>Vocal Delivery Styles (Separate)</h3>
+              <p class="card-desc">Acoustic delivery modes kept distinct from emotion state:</p>
+              <div class="chip-row" id="emo-styles"></div>
+              <p class="muted-note">OmniVoice v0.2.1 supports native `whisper` instruct only.</p>
+            </article>
+            <article class="card">
+              <h3>Contextual Tags (Separate)</h3>
+              <p class="card-desc">Pragmatic cues kept out of canonical emotion labels:</p>
+              <div class="chip-row" id="emo-tags"></div>
+            </article>
+          </div>
+          <article class="card">
+            <h3>Undetermined Decision States</h3>
+            <div class="chip-row" id="emo-undetermined"></div>
+            <p class="muted-note">Text/audio emotion classifiers and multimodal fusion arrive in WS12.2–WS12.6.</p>
+          </article>
+        </section>
+
+        <!-- 5. Audio Library -->
+        <section class="view" id="view-audio-library" data-view="audio-library">
+          <div class="notice-card">
+            <span class="pill-tag">Local Output Directory</span>
+            <p>Plays and exports genuine WAV files stored in your per-user outputs directory under authenticated local session control.</p>
+          </div>
+          <article class="card">
+            <h3>Library Player (<span id="library-now-playing">Select a file below</span>)</h3>
+            <audio id="library-audio" class="audio-player hidden" controls preload="metadata"></audio>
+          </article>
+          <article class="card">
+            <h3>Generated Audio Files (<span id="library-count">0</span>)</h3>
+            <div id="library-body" class="empty-state">
+              <strong>No generated audio files yet</strong>
+              <p>Generated files will appear here once Voice Studio synthesis runs.</p>
+            </div>
+          </article>
+        </section>
+
+        <!-- 6. Model Manager -->
+        <section class="view" id="view-model-manager" data-view="model-manager">
+          <div class="notice-card">
+            <span class="pill-tag">Manual Setup Required — Non-Commercial Weights</span>
+            <p>VOXORA never auto-downloads restricted model weights. Guided import, SHA-256 verification, and setup workflows complete in WS13.3.</p>
+          </div>
+          <div class="two-col">
+            <article class="card">
+              <h3>OmniVoice TTS Model Status</h3>
+              <dl class="kv-list">
+                <dt>Target Directory</dt><dd id="mm-model-dir">Loading...</dd>
+                <dt>Package Installed</dt><dd id="mm-pkg">Checking...</dd>
+                <dt>Weights Present</dt><dd id="mm-weights">Checking...</dd>
+                <dt>Free Disk Space</dt><dd id="mm-disk">Checking...</dd>
+              </dl>
+            </article>
+            <article class="card">
+              <h3>Licensing & Hardware Notice</h3>
+              <ul class="clean-list">
+                <li><strong>OmniVoice Code:</strong> Apache-2.0</li>
+                <li><strong>OmniVoice Pretrained Weights:</strong> <strong>CC-BY-NC</strong> (Non-commercial use only; cannot be bundled commercially)</li>
+                <li><strong>Hardware Baseline:</strong> NVIDIA CUDA GPU with &gt;= 6 GB VRAM (`CPU` fallback is currently unsupported for OmniVoice inference)</li>
+              </ul>
+            </article>
+          </div>
+        </section>
+
+        <!-- 7. System Diagnostics -->
+        <section class="view" id="view-diagnostics" data-view="diagnostics">
+          <div class="two-col">
+            <article class="card">
+              <h3>System & Runtime Environment</h3>
+              <dl class="kv-list" id="diag-sys">
+                <dt>OS Platform</dt><dd id="diag-os">Loading...</dd>
+                <dt>Bundled Python</dt><dd id="diag-py">Loading...</dd>
+                <dt>CPU Threads</dt><dd id="diag-cpu">Loading...</dd>
+                <dt>CUDA GPU</dt><dd id="diag-gpu">Loading...</dd>
+                <dt>VRAM (Free / Total)</dt><dd id="diag-vram">Loading...</dd>
+                <dt>Backend Endpoint</dt><dd id="diag-backend">Loading...</dd>
+              </dl>
+            </article>
+            <article class="card">
+              <h3>Per-User Data Isolation (%LOCALAPPDATA%\VOXORA)</h3>
+              <dl class="kv-list" id="diag-paths">
+                <dt>Config</dt><dd id="path-config">Loading...</dd>
+                <dt>Storage (Profiles)</dt><dd id="path-storage">Loading...</dd>
+                <dt>Outputs (Audio)</dt><dd id="path-outputs">Loading...</dd>
+                <dt>Models</dt><dd id="path-models">Loading...</dd>
+                <dt>Cache</dt><dd id="path-cache">Loading...</dd>
+                <dt>Logs</dt><dd id="path-logs">Loading...</dd>
+              </dl>
+            </article>
+          </div>
+          <article class="card">
+            <h3>Redacted Runtime Logs</h3>
+            <pre class="log-box" id="diag-logs">Loading redacted logs...</pre>
+          </article>
+        </section>
+
+        <!-- 8. Settings -->
+        <section class="view" id="view-settings" data-view="settings">
+          <div class="notice-card">
+            <span class="pill-tag">Security & Storage Posture Active — Controls Wire in WS13.3</span>
+            <p>Per-user AppData isolation, Windows DPAPI master key protection, loopback binding, and per-launch session authentication are active by default.</p>
+          </div>
+          <article class="card">
+            <h3>Active Security & Desktop Guarantees</h3>
+            <dl class="kv-list">
+              <dt>Network Exposure</dt><dd id="set-loopback">127.0.0.1 Loopback Only</dd>
+              <dt>Session Auth</dt><dd id="set-auth">Per-Launch Random Token</dd>
+              <dt>Master Key Encryption</dt><dd id="set-dpapi">Windows DPAPI Protected</dd>
+              <dt>Data Directory</dt><dd id="set-data-dir">Loading...</dd>
+            </dl>
+          </article>
+        </section>
+
+        <!-- 9. About VOXORA -->
+        <section class="view" id="view-about" data-view="about">
+          <article class="card">
+            <div class="about-head">
+              <img src="/assets/voxora.png" alt="VOXORA" width="56" height="56" />
+              <div>
+                <h2>VOXORA — AI Voice Studio</h2>
+                <p class="muted" id="about-version">Version 0.1.0 · Milestone WS13.1 Desktop Shell</p>
+              </div>
+            </div>
+            <p>VOXORA is a consent-enforced, local-first multilingual voice cloning studio built with FastAPI, pywebview (Edge WebView2), and PyTorch.</p>
+            <ul class="clean-list">
+              <li><strong>Privacy Guarantee:</strong> Voice profiles are encrypted at rest with AES-256-GCM; no credentials or personal recordings ship with the application.</li>
+              <li><strong>Upstream Licenses:</strong> OmniVoice code (Apache-2.0), OmniVoice pretrained weights (CC-BY-NC non-commercial), Whisper (MIT), Core Python stack (MIT/BSD/Apache-2.0).</li>
+              <li><strong>Current Milestone:</strong> WS13.2 OmniVoice Desktop Synthesis Integration. Guided Model Manager downloads, full Voice Profile CRUD, and Inno Setup packaging follow in WS13.3–WS13.7.</li>
+            </ul>
+          </article>
+        </section>
+      </main>
+    </div>
+  </div>
+  <script src="/app.js"></script>
+</body>
+</html>
